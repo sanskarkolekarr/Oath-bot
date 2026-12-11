@@ -355,8 +355,8 @@ def render_logout_card(
     # Bot logo badge top-right + pills
     _paste_circle_image(img, BOT_LOGO_PATH, (width - 92, 44), 44, ring_color=BORDER_COLOR, ring_width=2)
     px = width - 108
-    phase_color = "#1F2A44" if cycle_info.phase == "CLIMB" else "#2B2042"
-    phase_text = f"{cycle_info.cycle_key} • {cycle_info.phase}"
+    phase_color = "#1F2A44"
+    phase_text = f"Cycle {cycle_info.cycle_number} • {cycle_info.phase}"
     pw = int(draw.textlength(phase_text, font=f_pill)) + 28
     _draw_pill(draw, px - pw, 52, phase_text, phase_color, font=f_pill, outline=BORDER_COLOR)
     if is_clean_sweep:
@@ -488,7 +488,7 @@ def render_profile_card(
     # Two Rank Panels (Cycle Rank & Year Rank)
     panel_w = 412
     draw.rounded_rectangle([48, y_cursor, 48 + panel_w, y_cursor + 144], radius=14, fill=PANEL_ALT, outline=BORDER_COLOR, width=1)
-    cycle_label = "CYCLE RANK (OATHKEEPER HOLD)" if is_locked else "CYCLE RANK"
+    cycle_label = "CYCLE RANK"
     draw.text((68, y_cursor + 16), cycle_label, font=f_label, fill=TEXT_MUTED)
     draw.text((68, y_cursor + 38), cycle_rank.name, font=f_val, fill=cycle_rank.color_hex)
     draw.text((68, y_cursor + 74), f"{cycle_rp:,} Cycle RP", font=f_sub, fill=TEXT_PRIMARY)

@@ -437,11 +437,7 @@ class AppwriteDB:
         new_level = calculate_level(new_year_rp)
         new_cycle_rp = prev_cycle_rp + earned_rp
         effective_rank = get_cycle_rank(new_cycle_rp)
-
-        if cycle_info.phase == "FINAL PUSH" and new_cycle_rp >= OATHKEEPER_MIN_RP:
-            new_locked_rank = "Oathkeeper"
-        else:
-            new_locked_rank = None
+        new_locked_rank = None
 
         ranked_up = effective_rank.name != prev_rank_name
 
@@ -629,39 +625,8 @@ class AppwriteDB:
 
             users = await self.list_all_users()
 
-            # Case 1: Same cycle transitioning between CLIMB (~105 days) and FINAL PUSH (final ~15 days)
+            # Case 1: Same cycle (ensure phase is Active and clear any stale locked_rank)
             if prev_year == info.year and prev_cycle == info.cycle_number:
-                if info.phase == "FINAL PUSH":
-                    locked_count = 0
-                    for user in users:
-                        c_rp = int(user.get("cycle_rp", 0))
-                        if c_rp >= OATHKEEPER_MIN_RP and user.get("locked_rank") != "Oathkeeper":
-                            await asyncio.to_thread(
-                                self.tables.update_row,
-                                database_id=self.db_id,
-                                table_id=await self._resolve_table_id(USERS_TABLE),
-                                row_id=user["$id"],
-                                data={"locked_rank": "Oathkeeper"},
-                            )
-                            locked_count += 1
-
-                    await asyncio.to_thread(
-                        self.tables.update_row,
-                        database_id=self.db_id,
-                        table_id=await self._resolve_table_id(META_TABLE),
-                        row_id=meta_id,
-                        data={
-                            "current_phase": info.phase,
-                            "updated_at": now.isoformat(),
-                        },
-                    )
-                    return {
-                        "type": "enter_final_push",
-                        "cycle_info": info,
-                        "oathkeepers_locked": locked_count,
-                    }
-
-                # Returning to active CLIMB (e.g. migrating from old Month-4 HOLD): clear stale locks
                 for user in users:
                     if user.get("locked_rank"):
                         await asyncio.to_thread(

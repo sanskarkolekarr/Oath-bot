@@ -144,7 +144,7 @@ def get_cycle_info(dt: datetime | None = None, tz: ZoneInfo | None = None) -> Cy
     total_days = (cycle_end - cycle_start).days + 1
     days_remaining = max(0, (cycle_end - today).days)
 
-    phase = "CLIMB" if day_in_cycle <= CLIMB_DAYS_PER_CYCLE else "FINAL PUSH"
+    phase = "Active"
     cycle_key = f"{dt.year}-C{cycle_number}"
     months_label = CYCLE_MONTH_RANGES[cycle_number]
     label = f"Cycle {cycle_number} ({months_label} {dt.year})"

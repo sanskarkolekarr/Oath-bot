@@ -117,18 +117,7 @@ class YearArcBot(commands.Bot):
             return info
 
         t_type = transition["type"]
-        if t_type == "enter_final_push":
-            embed = discord.Embed(
-                title=f"Final Push Window — {info.label}",
-                description=(
-                    f"We've entered the final **{info.days_remaining} days** of **Cycle {info.cycle_number}** (**FINAL PUSH**).\n"
-                    f"Oathkeepers (**{transition['oathkeepers_locked']}** members at 85,000+ RP) hold & showcase their top rank into the cycle finish, "
-                    "while everyone else can keep pushing for Cycle RP, **Full-Year RP**, and **Levels**!"
-                ),
-                color=0x8957E5,
-            )
-            await ann_channel.send(embed=embed)
-        elif t_type in ("new_cycle", "new_year"):
+        if t_type in ("new_cycle", "new_year"):
             prev_label = f"{transition['prev_year']}-C{transition['prev_cycle']}"
             title = (
                 f"New Year & Cycle Started — {info.label}"
@@ -408,10 +397,8 @@ def register_commands(bot: YearArcBot) -> None:
         embed.add_field(
             name="4. 4-Month Cycles & Commands",
             value=(
-                "• **3 Cycles/Year:** Jan–Apr, May–Aug, Sep–Dec (~120 days each).\n"
-                "• **Active Climb (~105 days):** Earn Cycle RP from **Initiate 1** up to **Oathkeeper (85,000+ RP)**.\n"
-                "• **Final Push (~15 days):** Oathkeepers hold & showcase their crown into the cycle end while "
-                "everyone continues earning Cycle RP, Full-Year RP, and Levels.\n"
+                "• **3 Cycles/Year:** Jan–Apr, May–Aug, Sep–Dec.\n"
+                "• **Continuous Climb:** Earn both Cycle RP (**Initiate 1** → **Oathkeeper 85,000+ RP**) and Full-Year RP every day across all 4 months of each cycle.\n"
                 "• **Stats:** `/leaderboard`, `/profile [member]`, `/history [member]`."
             ),
             inline=False,
