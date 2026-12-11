@@ -7,7 +7,7 @@ import io
 import logging
 import re
 import time as py_time
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -19,6 +19,7 @@ from src.cards import (
     render_leaderboard_card,
     render_logout_card,
     render_profile_card,
+    warm_card_assets,
 )
 from src.config import MIN_DAILY_TASKS, Config
 from src.db_appwrite import AppwriteDB
@@ -47,6 +48,14 @@ class YearArcBot(commands.Bot):
         self._registering_users: set[int] = set()
         self._tasks_cache: dict[int, tuple[float, list[dict[str, Any]]]] = {}
         self._session_cache: dict[tuple[int, str], tuple[float, dict[str, Any] | None]] = {}
+        self._user_locks: dict[int, asyncio.Lock] = {}
+
+    def get_user_lock(self, user_id: int) -> asyncio.Lock:
+        lock = self._user_locks.get(user_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._user_locks[user_id] = lock
+        return lock
 
     def invalidate_user_cache(self, user_id: int) -> None:
         self._tasks_cache.pop(user_id, None)
@@ -77,15 +86,18 @@ class YearArcBot(commands.Bot):
 
     async def setup_hook(self) -> None:
         try:
+            await asyncio.to_thread(warm_card_assets)
             await self.db._resolve_table_id("users")
         except Exception:
-            logger.exception("Failed to pre-warm table ID cache")
+            logger.exception("Failed to pre-warm startup caches")
         await self.tree.sync()
         logger.info("Slash commands synced.")
         if not self.cycle_watcher.is_running():
             self.cycle_watcher.start()
         if not self.monday_aim_reminder.is_running():
             self.monday_aim_reminder.start()
+        if not self.midnight_auto_close.is_running():
+            self.midnight_auto_close.start()
 
     async def on_ready(self) -> None:
         logger.info("Logged in as %s (ID: %s)", self.user, self.user.id if self.user else "?")
@@ -258,6 +270,85 @@ class YearArcBot(commands.Bot):
 
     @monday_aim_reminder.before_loop
     async def before_monday_aim_reminder(self) -> None:
+        await self.wait_until_ready()
+
+    async def run_midnight_auto_close(
+        self, now: datetime | None = None
+    ) -> dict[str, Any]:
+        """Auto-close any open sessions from yesterday with gentle pacing."""
+        current_now = now or self.now()
+        yesterday_dt = current_now - timedelta(days=1)
+        yesterday_str = yesterday_dt.strftime("%Y-%m-%d")
+        cycle_info = get_cycle_info(yesterday_dt, self.config.timezone)
+
+        open_sessions = await self.db.get_open_sessions_for_date(yesterday_str)
+        closed_count = 0
+        summary_channel = self.get_channel_or_fallback(self.config.summary_channel_id)
+
+        for sess in open_sessions:
+            uid_str = str(sess["user_id"])
+            uid_int = int(uid_str)
+            async with self.get_user_lock(uid_int):
+                fresh = await self.db.get_session(uid_int, yesterday_str)
+                if fresh is None or fresh.get("status") != "open":
+                    continue
+                user = await self.db.get_user(uid_int)
+                if user is None:
+                    continue
+
+                result = await self.db.close_session_and_update_user(
+                    user, fresh, current_now, cycle_info
+                )
+                self.invalidate_user_cache(uid_int)
+                closed_count += 1
+
+                if summary_channel is not None:
+                    updated_user = result["user"]
+                    shown_name = updated_user.get("display_name") or updated_user.get("username") or uid_str
+                    effective_rank = result["effective_rank"]
+                    card_buf = await asyncio.to_thread(
+                        render_logout_card,
+                        display_name=shown_name,
+                        session_date=yesterday_str,
+                        completion_pct=result["completion_pct"],
+                        earned_rp=result["earned_rp"],
+                        completed_count=result["completed_count"],
+                        missed_count=result["missed_count"],
+                        total_tasks=result["total_tasks"],
+                        rank=effective_rank,
+                        level=int(updated_user["level"]),
+                        cycle_rp=int(updated_user["cycle_rp"]),
+                        year_rp=int(updated_user["year_rp"]),
+                        cycle_info=cycle_info,
+                        is_clean_sweep=result["is_clean_sweep"],
+                    )
+                    card_file = discord.File(card_buf, filename=f"autoclose_{uid_str}_{yesterday_str}.png")
+                    embed = discord.Embed(
+                        title=f"Midnight Auto-Close — {shown_name} ({yesterday_str})",
+                        description=(
+                            f"Completion: **{result['completion_pct']:.1f}%** "
+                            f"({result['completed_count']}/{result['total_tasks']}) • "
+                            f"**+{result['earned_rp']:,} RP**"
+                        ),
+                        color=effective_rank.color_int,
+                    )
+                    embed.set_image(url=f"attachment://{card_file.filename}")
+                    await summary_channel.send(embed=embed, file=card_file)
+
+            await asyncio.sleep(0.35)
+
+        return {"date": yesterday_str, "closed_count": closed_count}
+
+    @tasks.loop(time=time(hour=0, minute=2, tzinfo=ZoneInfo("Asia/Kolkata")))
+    async def midnight_auto_close(self) -> None:
+        try:
+            result = await self.run_midnight_auto_close()
+            logger.info("Midnight auto-close run: %s", result)
+        except Exception:
+            logger.exception("Failed running midnight auto-close")
+
+    @midnight_auto_close.before_loop
+    async def before_midnight_auto_close(self) -> None:
         await self.wait_until_ready()
 
 
@@ -437,42 +528,43 @@ def register_commands(bot: YearArcBot) -> None:
             return
 
         member = interaction.user
-        existing = await bot.db.get_user(member.id)
-        if existing and existing.get("is_registered", False):
-            _, role_note = await _assign_oath_role(bot, member)
-            await interaction.followup.send(
-                f"You are already registered as **{existing.get('display_name', member.display_name)}**! {role_note}",
-                ephemeral=True,
-            )
-            return
+        async with bot.get_user_lock(member.id):
+            existing = await bot.db.get_user(member.id)
+            if existing and existing.get("is_registered", False):
+                _, role_note = await _assign_oath_role(bot, member)
+                await interaction.followup.send(
+                    f"You are already registered as **{existing.get('display_name', member.display_name)}**! {role_note}",
+                    ephemeral=True,
+                )
+                return
 
-        if member.id in bot._registering_users:
-            await interaction.followup.send(
-                "You already have an active registration in your DMs! Check your direct messages.",
-                ephemeral=True,
-            )
-            return
+            if member.id in bot._registering_users:
+                await interaction.followup.send(
+                    "You already have an active registration in your DMs! Check your direct messages.",
+                    ephemeral=True,
+                )
+                return
 
-        try:
-            dm = await member.create_dm()
-            await dm.send(
-                f"Welcome to **Year-Arc Accountability**, {member.mention}! Let's get you registered.\n"
-                "You have **10 minutes** to reply to each step before registration times out—"
-                "have your Year-Arc Oath and 5+ daily non-negotiables ready. "
-                "You can type `cancel` at any time to stop.\n\n"
-                f"**Step 1/3 — Display Name**\n"
-                f"What name should appear on your profile & leaderboard cards? "
-                f"(Type `skip` to use **{member.display_name}**)"
-            )
-        except discord.Forbidden:
-            await interaction.followup.send(
-                "I couldn't DM you! Please enable **Direct Messages from server members** in your "
-                "Discord Privacy Settings, then run `/register` again.",
-                ephemeral=True,
-            )
-            return
+            try:
+                dm = await member.create_dm()
+                await dm.send(
+                    f"Welcome to **Year-Arc Accountability**, {member.mention}! Let's get you registered.\n"
+                    "You have **10 minutes** to reply to each step before registration times out—"
+                    "have your Year-Arc Oath and 5+ daily non-negotiables ready. "
+                    "You can type `cancel` at any time to stop.\n\n"
+                    f"**Step 1/3 — Display Name**\n"
+                    f"What name should appear on your profile & leaderboard cards? "
+                    f"(Type `skip` to use **{member.display_name}**)"
+                )
+            except discord.Forbidden:
+                await interaction.followup.send(
+                    "I couldn't DM you! Please enable **Direct Messages from server members** in your "
+                    "Discord Privacy Settings, then run `/register` again.",
+                    ephemeral=True,
+                )
+                return
 
-        bot._registering_users.add(member.id)
+            bot._registering_users.add(member.id)
         await interaction.followup.send(
             "Check your **DMs**! I've sent you a message to complete your registration and claim "
             f"**@{bot.config.oath_role_name}**.",
@@ -703,53 +795,54 @@ def register_commands(bot: YearArcBot) -> None:
     @bot.tree.command(name="checkin", description="Open today's accountability session and view your checklist.")
     async def checkin_cmd(interaction: discord.Interaction) -> None:
         await interaction.response.defer(ephemeral=True)
-        if await _require_registered(bot, interaction) is None:
-            return
-        cycle_info = await bot.check_and_announce_transitions()
+        async with bot.get_user_lock(interaction.user.id):
+            if await _require_registered(bot, interaction) is None:
+                return
+            cycle_info = await bot.check_and_announce_transitions()
 
-        tasks_list = await bot.db.get_user_tasks(interaction.user.id)
-        if len(tasks_list) < MIN_DAILY_TASKS:
-            await interaction.followup.send(
-                f"You need at least **{MIN_DAILY_TASKS}** daily non-negotiables before checking in "
-                f"(you currently have **{len(tasks_list)}**). Use `/add-task` first.",
-                ephemeral=True,
+            tasks_list = await bot.db.get_user_tasks(interaction.user.id)
+            if len(tasks_list) < MIN_DAILY_TASKS:
+                await interaction.followup.send(
+                    f"You need at least **{MIN_DAILY_TASKS}** daily non-negotiables before checking in "
+                    f"(you currently have **{len(tasks_list)}**). Use `/edit-task` first.",
+                    ephemeral=True,
+                )
+                return
+
+            now = bot.now()
+            session_date = now.strftime("%Y-%m-%d")
+            session, created = await bot.db.create_or_get_session(
+                interaction.user.id, session_date, tasks_list, now
             )
-            return
+            bot._tasks_cache[interaction.user.id] = (py_time.monotonic(), tasks_list)
+            bot._session_cache[(interaction.user.id, session_date)] = (py_time.monotonic(), session)
 
-        now = bot.now()
-        session_date = now.strftime("%Y-%m-%d")
-        session, created = await bot.db.create_or_get_session(
-            interaction.user.id, session_date, tasks_list, now
-        )
-        bot._tasks_cache[interaction.user.id] = (py_time.monotonic(), tasks_list)
-        bot._session_cache[(interaction.user.id, session_date)] = (py_time.monotonic(), session)
+            if session.get("status") == "closed":
+                await interaction.followup.send(
+                    f"Today's session (**{session_date}**) is already logged out "
+                    f"(**{session.get('completion_pct', 0.0)}%**, **+{session.get('earned_rp', 0)} RP**).",
+                    ephemeral=True,
+                )
+                return
 
-        if session.get("status") == "closed":
-            await interaction.followup.send(
-                f"Today's session (**{session_date}**) is already logged out "
-                f"(**{session.get('completion_pct', 0.0)}%**, **+{session.get('earned_rp', 0)} RP**).",
-                ephemeral=True,
+            completed = set(session["completed_ids_list"])
+            titles = session["task_titles_map"]
+            lines = []
+            for idx, tid in enumerate(session["task_ids_list"], start=1):
+                mark = "✅" if tid in completed else "⬜"
+                lines.append(f"{idx}. {mark} **{titles.get(tid, tid)}**")
+
+            header = "Session opened!" if created else "Session already open!"
+            embed = discord.Embed(
+                title=f"{header} ({session_date})",
+                description=(
+                    f"**{cycle_info.label}** • Phase: **{cycle_info.phase}**\n\n"
+                    + "\n".join(lines)
+                    + "\n\nUse `/done` and pick a task from the dropdown (with image proof), then `/logout` to close the day."
+                ),
+                color=0x3FB950,
             )
-            return
-
-        completed = set(session["completed_ids_list"])
-        titles = session["task_titles_map"]
-        lines = []
-        for idx, tid in enumerate(session["task_ids_list"], start=1):
-            mark = "✅" if tid in completed else "⬜"
-            lines.append(f"{idx}. {mark} **{titles.get(tid, tid)}**")
-
-        header = "Session opened!" if created else "Session already open!"
-        embed = discord.Embed(
-            title=f"{header} ({session_date})",
-            description=(
-                f"**{cycle_info.label}** • Phase: **{cycle_info.phase}**\n\n"
-                + "\n".join(lines)
-                + "\n\nUse `/done` and pick a task from the dropdown (with image proof), then `/logout` to close the day."
-            ),
-            color=0x3FB950,
-        )
-        await interaction.followup.send(embed=embed, ephemeral=True)
+            await interaction.followup.send(embed=embed, ephemeral=True)
 
     @bot.tree.command(name="done", description="Mark a daily task complete with mandatory image proof.")
     @app_commands.describe(
@@ -763,159 +856,163 @@ def register_commands(bot: YearArcBot) -> None:
         proof: discord.Attachment,
     ) -> None:
         await interaction.response.defer(ephemeral=False)
-        if await _require_registered(bot, interaction) is None:
-            return
-        if not proof.content_type or not proof.content_type.startswith("image/"):
-            await interaction.followup.send(
-                "**No valid image = no tick.** Please attach a valid image (`image/*`).",
-                ephemeral=True,
-            )
-            return
+        async with bot.get_user_lock(interaction.user.id):
+            if await _require_registered(bot, interaction) is None:
+                return
+            if not proof.content_type or not proof.content_type.startswith("image/"):
+                await interaction.followup.send(
+                    "**No valid image = no tick.** Please attach a valid image (`image/*`).",
+                    ephemeral=True,
+                )
+                return
 
-        now = bot.now()
-        session_date = now.strftime("%Y-%m-%d")
-        session = await bot.db.get_session(interaction.user.id, session_date)
-        if session is None:
-            await interaction.followup.send(
-                "You have not checked in today. Run `/checkin` first.",
-                ephemeral=True,
-            )
-            return
-        if session.get("status") == "closed":
-            await interaction.followup.send(
-                f"Today's session (**{session_date}**) is already closed.",
-                ephemeral=True,
-            )
-            return
+            now = bot.now()
+            session_date = now.strftime("%Y-%m-%d")
+            session = await bot.db.get_session(interaction.user.id, session_date)
+            if session is None:
+                await interaction.followup.send(
+                    "You have not checked in today. Run `/checkin` first.",
+                    ephemeral=True,
+                )
+                return
+            if session.get("status") == "closed":
+                await interaction.followup.send(
+                    f"Today's session (**{session_date}**) is already closed.",
+                    ephemeral=True,
+                )
+                return
 
-        query = task.strip()
-        titles_map = session["task_titles_map"]
-        clean_tid: str | None = None
-        if query in session["task_ids_list"]:
-            clean_tid = query
-        else:
-            q_lower = query.lower()
-            for tid in session["task_ids_list"]:
-                if titles_map.get(tid, "").strip().lower() == q_lower:
-                    clean_tid = tid
-                    break
-
-        if clean_tid is None:
-            await interaction.followup.send(
-                f"Task `{task}` is not part of today's checked-in list. Please pick a task from the dropdown.",
-                ephemeral=True,
-            )
-            return
-        if clean_tid in session["completed_ids_list"]:
-            await interaction.followup.send(
-                f"**{titles_map.get(clean_tid, clean_tid)}** is already marked complete for today.",
-                ephemeral=True,
-            )
-            return
-
-        image_bytes = await proof.read()
-        task_title = session["task_titles_map"].get(clean_tid, clean_tid)
-        filename = proof.filename or "proof.png"
-
-        done_count = len(session["completed_ids_list"]) + 1
-        total_count = len(session["task_ids_list"])
-
-        def _build_proof_embed() -> tuple[discord.Embed, discord.File]:
-            file_obj = discord.File(io.BytesIO(image_bytes), filename=filename)
-            emb = discord.Embed(
-                title=f"✅ {task_title}",
-                description=(
-                    f"**Member:** {interaction.user.mention}\n"
-                    f"**Progress:** **{done_count}/{total_count}** • {session_date}"
-                ),
-                color=0x3FB950,
-            )
-            emb.set_image(url=f"attachment://{filename}")
-            return emb, file_obj
-
-        public_embed, public_file = _build_proof_embed()
-        reply_msg = await interaction.followup.send(embed=public_embed, file=public_file, wait=True)
-        posted_url = reply_msg.attachments[0].url if reply_msg.attachments else proof.url
-
-        proof_channel = bot.get_channel_or_fallback(bot.config.proof_channel_id)
-        if proof_channel is not None and getattr(proof_channel, "id", None) != interaction.channel_id:
-            ch_embed, ch_file = _build_proof_embed()
-            sent_msg = await proof_channel.send(embed=ch_embed, file=ch_file)
-            if sent_msg.attachments:
-                posted_url = sent_msg.attachments[0].url
+            query = task.strip()
+            titles_map = session["task_titles_map"]
+            clean_tid: str | None = None
+            if query in session["task_ids_list"]:
+                clean_tid = query
             else:
-                posted_url = sent_msg.jump_url
+                q_lower = query.lower()
+                for tid in session["task_ids_list"]:
+                    if titles_map.get(tid, "").strip().lower() == q_lower:
+                        clean_tid = tid
+                        break
 
-        updated_session = await bot.db.mark_task_done(session, clean_tid, posted_url)
-        bot._session_cache[(interaction.user.id, session_date)] = (py_time.monotonic(), updated_session)
+            if clean_tid is None:
+                await interaction.followup.send(
+                    f"Task `{task}` is not part of today's checked-in list. Please pick a task from the dropdown.",
+                    ephemeral=True,
+                )
+                return
+            if clean_tid in session["completed_ids_list"]:
+                await interaction.followup.send(
+                    f"**{titles_map.get(clean_tid, clean_tid)}** is already marked complete for today.",
+                    ephemeral=True,
+                )
+                return
+
+            image_bytes = await proof.read()
+            task_title = session["task_titles_map"].get(clean_tid, clean_tid)
+            filename = proof.filename or "proof.png"
+
+            done_count = len(session["completed_ids_list"]) + 1
+            total_count = len(session["task_ids_list"])
+
+            def _build_proof_embed() -> tuple[discord.Embed, discord.File]:
+                file_obj = discord.File(io.BytesIO(image_bytes), filename=filename)
+                emb = discord.Embed(
+                    title=f"✅ {task_title}",
+                    description=(
+                        f"**Member:** {interaction.user.mention}\n"
+                        f"**Progress:** **{done_count}/{total_count}** • {session_date}"
+                    ),
+                    color=0x3FB950,
+                )
+                emb.set_image(url=f"attachment://{filename}")
+                return emb, file_obj
+
+            public_embed, public_file = _build_proof_embed()
+            reply_msg = await interaction.followup.send(embed=public_embed, file=public_file, wait=True)
+            posted_url = reply_msg.attachments[0].url if reply_msg.attachments else proof.url
+
+            proof_channel = bot.get_channel_or_fallback(bot.config.proof_channel_id)
+            if proof_channel is not None and getattr(proof_channel, "id", None) != interaction.channel_id:
+                ch_embed, ch_file = _build_proof_embed()
+                sent_msg = await proof_channel.send(embed=ch_embed, file=ch_file)
+                if sent_msg.attachments:
+                    posted_url = sent_msg.attachments[0].url
+                else:
+                    posted_url = sent_msg.jump_url
+
+            updated_session = await bot.db.mark_task_done(session, clean_tid, posted_url)
+            bot._session_cache[(interaction.user.id, session_date)] = (py_time.monotonic(), updated_session)
 
     @bot.tree.command(name="logout", description="Close today's session, calculate RP, and post your day summary.")
     async def logout_cmd(interaction: discord.Interaction) -> None:
         await interaction.response.defer(ephemeral=True)
-        user = await _require_registered(bot, interaction)
-        if user is None:
-            return
-        cycle_info = await bot.check_and_announce_transitions()
+        async with bot.get_user_lock(interaction.user.id):
+            user = await _require_registered(bot, interaction)
+            if user is None:
+                return
+            cycle_info = await bot.check_and_announce_transitions()
 
-        tasks_list = await bot.db.get_user_tasks(interaction.user.id)
-        if len(tasks_list) < MIN_DAILY_TASKS:
-            await interaction.followup.send(
-                f"You must have at least **{MIN_DAILY_TASKS}** daily non-negotiables before `/logout`.",
-                ephemeral=True,
+            tasks_list = await bot.db.get_user_tasks(interaction.user.id)
+            if len(tasks_list) < MIN_DAILY_TASKS:
+                await interaction.followup.send(
+                    f"You must have at least **{MIN_DAILY_TASKS}** daily non-negotiables before `/logout`.",
+                    ephemeral=True,
+                )
+                return
+
+            now = bot.now()
+            session_date = now.strftime("%Y-%m-%d")
+            session = await bot.db.get_session(interaction.user.id, session_date)
+            if session is None:
+                await interaction.followup.send(
+                    "You haven't checked in today. Run `/checkin` first.",
+                    ephemeral=True,
+                )
+                return
+            if session.get("status") == "closed":
+                await interaction.followup.send(
+                    f"Today's session (**{session_date}**) is already closed.",
+                    ephemeral=True,
+                )
+                return
+
+            result = await bot.db.close_session_and_update_user(user, session, now, cycle_info)
+            bot.invalidate_user_cache(interaction.user.id)
+            updated_user = result["user"]
+            updated_session = result["session"]
+            effective_rank = result["effective_rank"]
+
+            completed_set = set(updated_session["completed_ids_list"])
+            titles = updated_session["task_titles_map"]
+            checklist_lines = [
+                f"{'✅' if tid in completed_set else '❌'} {titles.get(tid, tid)}"
+                for tid in updated_session["task_ids_list"]
+            ]
+
+            try:
+                avatar_bytes = await interaction.user.display_avatar.with_size(128).read()
+            except Exception:
+                avatar_bytes = None
+
+            shown_name = updated_user.get("display_name") or interaction.user.display_name
+            card_buf = await asyncio.to_thread(
+                render_logout_card,
+                display_name=shown_name,
+                session_date=session_date,
+                completion_pct=result["completion_pct"],
+                earned_rp=result["earned_rp"],
+                completed_count=result["completed_count"],
+                missed_count=result["missed_count"],
+                total_tasks=result["total_tasks"],
+                rank=effective_rank,
+                level=int(updated_user["level"]),
+                cycle_rp=int(updated_user["cycle_rp"]),
+                year_rp=int(updated_user["year_rp"]),
+                cycle_info=cycle_info,
+                is_clean_sweep=result["is_clean_sweep"],
+                avatar_bytes=avatar_bytes,
             )
-            return
-
-        now = bot.now()
-        session_date = now.strftime("%Y-%m-%d")
-        session = await bot.db.get_session(interaction.user.id, session_date)
-        if session is None:
-            await interaction.followup.send(
-                "You haven't checked in today. Run `/checkin` first.",
-                ephemeral=True,
-            )
-            return
-        if session.get("status") == "closed":
-            await interaction.followup.send(
-                f"Today's session (**{session_date}**) is already closed.",
-                ephemeral=True,
-            )
-            return
-
-        result = await bot.db.close_session_and_update_user(user, session, now, cycle_info)
-        updated_user = result["user"]
-        updated_session = result["session"]
-        effective_rank = result["effective_rank"]
-
-        completed_set = set(updated_session["completed_ids_list"])
-        titles = updated_session["task_titles_map"]
-        checklist_lines = [
-            f"{'✅' if tid in completed_set else '❌'} {titles.get(tid, tid)}"
-            for tid in updated_session["task_ids_list"]
-        ]
-
-        try:
-            avatar_bytes = await interaction.user.display_avatar.with_size(128).read()
-        except Exception:
-            avatar_bytes = None
-
-        shown_name = updated_user.get("display_name") or interaction.user.display_name
-        card_buf = render_logout_card(
-            display_name=shown_name,
-            session_date=session_date,
-            completion_pct=result["completion_pct"],
-            earned_rp=result["earned_rp"],
-            completed_count=result["completed_count"],
-            missed_count=result["missed_count"],
-            total_tasks=result["total_tasks"],
-            rank=effective_rank,
-            level=int(updated_user["level"]),
-            cycle_rp=int(updated_user["cycle_rp"]),
-            year_rp=int(updated_user["year_rp"]),
-            cycle_info=cycle_info,
-            is_clean_sweep=result["is_clean_sweep"],
-            avatar_bytes=avatar_bytes,
-        )
-        card_file = discord.File(card_buf, filename=f"logout_{interaction.user.id}_{session_date}.png")
+            card_file = discord.File(card_buf, filename=f"logout_{interaction.user.id}_{session_date}.png")
 
         summary_embed = discord.Embed(
             title=f"Daily Logout — {interaction.user.display_name} ({session_date})",
@@ -1071,7 +1168,8 @@ def register_commands(bot: YearArcBot) -> None:
                 }
             )
 
-        card_buf = render_leaderboard_card(
+        card_buf = await asyncio.to_thread(
+            render_leaderboard_card,
             title=f"Leaderboard — {category.name}",
             subtitle=f"{cycle_info.label} • Phase: {cycle_info.phase}",
             entries=entries,
@@ -1119,7 +1217,8 @@ def register_commands(bot: YearArcBot) -> None:
         except Exception:
             avatar_bytes = None
 
-        card_buf = render_profile_card(
+        card_buf = await asyncio.to_thread(
+            render_profile_card,
             display_name=shown_name,
             cycle_rank=c_rank,
             year_rank=y_rank,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import io
 import os
 import unicodedata
@@ -34,6 +35,7 @@ def _sanitize_text(text: str) -> str:
     return "".join(ch for ch in normalized if ch.isprintable())
 
 
+@functools.lru_cache(maxsize=32)
 def _load_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     candidates = (
         [
@@ -116,6 +118,36 @@ def _to_png_bytes(img: Image.Image) -> io.BytesIO:
     return buf
 
 
+@functools.lru_cache(maxsize=8)
+def _load_cached_logo(size: int) -> Image.Image | None:
+    if not BOT_LOGO_PATH.exists():
+        return None
+    try:
+        with Image.open(BOT_LOGO_PATH) as im:
+            return im.convert("RGBA").resize((size, size), Image.Resampling.LANCZOS)
+    except Exception:
+        return None
+
+
+@functools.lru_cache(maxsize=8)
+def _circle_mask(size: int) -> Image.Image:
+    mask = Image.new("L", (size, size), 0)
+    ImageDraw.Draw(mask).ellipse((0, 0, size - 1, size - 1), fill=255)
+    return mask
+
+
+def warm_card_assets() -> None:
+    """Pre-load fonts and bot logo into memory on startup."""
+    for sz, is_bold in (
+        (31, True), (30, True), (28, True), (25, True), (24, True), (20, True),
+        (17, False), (16, False), (15, True), (14, True), (13, True),
+    ):
+        _load_font(sz, bold=is_bold)
+    for logo_sz in (44, 46):
+        _load_cached_logo(logo_sz)
+        _circle_mask(logo_sz)
+
+
 def _paste_circle_image(
     canvas: Image.Image,
     image_source: bytes | Path,
@@ -124,19 +156,26 @@ def _paste_circle_image(
     ring_color: str | None = None,
     ring_width: int = 3,
 ) -> None:
-    try:
-        if isinstance(image_source, Path):
-            if not image_source.exists():
-                return
-            src = Image.open(image_source).convert("RGBA")
-        else:
-            src = Image.open(io.BytesIO(image_source)).convert("RGBA")
-    except Exception:
+    src: Image.Image | None = None
+    if isinstance(image_source, Path) and image_source == BOT_LOGO_PATH:
+        src = _load_cached_logo(size)
+    else:
+        try:
+            if isinstance(image_source, Path):
+                if not image_source.exists():
+                    return
+                with Image.open(image_source) as im:
+                    src = im.convert("RGBA").resize((size, size), Image.Resampling.LANCZOS)
+            else:
+                with Image.open(io.BytesIO(image_source)) as im:
+                    src = im.convert("RGBA").resize((size, size), Image.Resampling.LANCZOS)
+        except Exception:
+            return
+
+    if src is None:
         return
 
-    src = src.resize((size, size), Image.Resampling.LANCZOS)
-    mask = Image.new("L", (size, size), 0)
-    ImageDraw.Draw(mask).ellipse((0, 0, size - 1, size - 1), fill=255)
+    mask = _circle_mask(size)
 
     x, y = xy
     if ring_color:

@@ -347,6 +347,17 @@ class AppwriteDB:
             return None
         return self._hydrate_session(_row_to_dict(res.rows[0]))
 
+    async def get_open_sessions_for_date(self, session_date: str) -> list[dict[str, Any]]:
+        """Return all open day_sessions for a given YYYY-MM-DD date."""
+        rows = await self._list_all_rows(
+            SESSIONS_TABLE,
+            queries=[
+                Query.equal("session_date", session_date),
+                Query.equal("status", "open"),
+            ],
+        )
+        return [self._hydrate_session(r) for r in rows]
+
     @staticmethod
     def _hydrate_session(raw: dict[str, Any]) -> dict[str, Any]:
         raw["task_ids_list"] = _json_loads_list(raw.get("task_ids"))
