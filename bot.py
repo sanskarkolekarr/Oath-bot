@@ -914,9 +914,14 @@ def register_commands(bot: YearArcBot) -> None:
             done_count = len(session["completed_ids_list"]) + 1
             total_count = len(session["task_ids_list"])
 
-            def _build_proof_embed() -> tuple[discord.Embed, discord.File]:
-                file_obj = discord.File(io.BytesIO(image_bytes), filename=filename)
-                emb = discord.Embed(
+            proof_channel = bot.get_channel_or_fallback(
+                bot.config.proof_channel_id, interaction.channel
+            )
+            posted_url = proof.url
+
+            if proof_channel is not None:
+                ch_file = discord.File(io.BytesIO(image_bytes), filename=filename)
+                ch_embed = discord.Embed(
                     title=f"✅ {task_title}",
                     description=(
                         f"**Member:** {interaction.user.mention}\n"
@@ -924,16 +929,7 @@ def register_commands(bot: YearArcBot) -> None:
                     ),
                     color=0x3FB950,
                 )
-                emb.set_image(url=f"attachment://{filename}")
-                return emb, file_obj
-
-            public_embed, public_file = _build_proof_embed()
-            reply_msg = await interaction.followup.send(embed=public_embed, file=public_file, wait=True)
-            posted_url = reply_msg.attachments[0].url if reply_msg.attachments else proof.url
-
-            proof_channel = bot.get_channel_or_fallback(bot.config.proof_channel_id)
-            if proof_channel is not None and getattr(proof_channel, "id", None) != interaction.channel_id:
-                ch_embed, ch_file = _build_proof_embed()
+                ch_embed.set_image(url=f"attachment://{filename}")
                 sent_msg = await proof_channel.send(embed=ch_embed, file=ch_file)
                 if sent_msg.attachments:
                     posted_url = sent_msg.attachments[0].url
@@ -942,6 +938,10 @@ def register_commands(bot: YearArcBot) -> None:
 
             updated_session = await bot.db.mark_task_done(session, clean_tid, posted_url)
             bot._session_cache[(interaction.user.id, session_date)] = (py_time.monotonic(), updated_session)
+
+            await interaction.followup.send(
+                f"✅ Task logged — **{done_count}/{total_count}** tasks completed."
+            )
 
     @bot.tree.command(name="logout", description="Close today's session, calculate RP, and post your day summary.")
     async def logout_cmd(interaction: discord.Interaction) -> None:
