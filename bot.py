@@ -409,8 +409,8 @@ async def _require_registered(
 
 
 async def _require_admin(interaction: discord.Interaction) -> bool:
-    """Strictly restrict admin commands to ADMIN_USER_ID."""
-    if int(interaction.user.id) != ADMIN_USER_ID:
+    """Strictly restrict admin commands to ADMIN_USER_ID (1442460865285853315)."""
+    if str(interaction.user.id) != str(ADMIN_USER_ID):
         if interaction.response.is_done():
             await interaction.followup.send("Unauthorized.", ephemeral=True)
         else:
@@ -1221,7 +1221,7 @@ def register_commands(bot: YearArcBot) -> None:
     @bot.tree.command(name="profile", description="View a member's accountability profile card.")
     @app_commands.describe(member="Member to inspect (defaults to you)")
     async def profile_cmd(
-        interaction: discord.Interaction, member: discord.Member | None = None
+        interaction: discord.Interaction, member: discord.User | None = None
     ) -> None:
         await interaction.response.defer()
         cycle_info = await bot.check_and_announce_transitions()
@@ -1283,7 +1283,7 @@ def register_commands(bot: YearArcBot) -> None:
     @bot.tree.command(name="history", description="View past 4-month cycle and full-year archives.")
     @app_commands.describe(member="Member to inspect (defaults to you)")
     async def history_cmd(
-        interaction: discord.Interaction, member: discord.Member | None = None
+        interaction: discord.Interaction, member: discord.User | None = None
     ) -> None:
         await interaction.response.defer()
         cycle_info = await bot.check_and_announce_transitions()
@@ -1446,152 +1446,173 @@ def register_commands(bot: YearArcBot) -> None:
     # Owner-Only Admin Commands (ADMIN_USER_ID = 1442460865285853315)
     # ------------------------------------------------------------------
     @bot.tree.command(name="admin-users", description="[Admin] List all registered Oath Members and standings.")
+    @app_commands.allowed_installs(guilds=True, users=True)
+    @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     async def admin_users_cmd(interaction: discord.Interaction) -> None:
         await interaction.response.defer(ephemeral=True)
         if not await _require_admin(interaction):
             return
 
-        users = [u for u in await bot.db.list_all_users() if u.get("is_registered", False)]
-        users.sort(key=lambda u: int(u.get("cycle_rp", 0)), reverse=True)
+        try:
+            users = [u for u in await bot.db.list_all_users() if u.get("is_registered", False)]
+            users.sort(key=lambda u: int(u.get("cycle_rp") or 0), reverse=True)
 
-        if not users:
-            await interaction.followup.send("No registered `@Oath Member` users found.", ephemeral=True)
-            return
+            if not users:
+                await interaction.followup.send("No registered `@Oath Member` users found.", ephemeral=True)
+                return
 
-        lines: list[str] = []
-        for idx, u in enumerate(users[:25], start=1):
-            c_rp = int(u.get("cycle_rp", 0))
-            y_rp = int(u.get("year_rp", 0))
-            lvl = int(u.get("level", 1))
-            fd = int(u.get("free_days_balance") or 0)
-            c_rank = get_cycle_rank(c_rp)
-            alias = u.get("display_name") or u.get("username") or u["user_id"]
-            lines.append(
-                f"{idx}. <@{u['user_id']}> (**{alias}**) — **{c_rank.name}** | "
-                f"`{c_rp:,}` Cycle | `{y_rp:,}` Year | Lv.`{lvl}` | FD:`{fd}`"
+            lines: list[str] = []
+            for idx, u in enumerate(users[:25], start=1):
+                c_rp = int(u.get("cycle_rp") or 0)
+                y_rp = int(u.get("year_rp") or 0)
+                lvl = int(u.get("level") or 1)
+                fd = int(u.get("free_days_balance") or 0)
+                c_rank = get_cycle_rank(c_rp)
+                alias = u.get("display_name") or u.get("username") or u["user_id"]
+                lines.append(
+                    f"{idx}. <@{u['user_id']}> (**{alias}**) — **{c_rank.name}** | "
+                    f"`{c_rp:,}` Cycle | `{y_rp:,}` Year | Lv.`{lvl}` | FD:`{fd}`"
+                )
+
+            embed = discord.Embed(
+                title=f"Registered Oath Members ({len(users)})",
+                description="\n".join(lines)[:4000],
+                color=0x58A6FF,
             )
-
-        embed = discord.Embed(
-            title=f"Registered Oath Members ({len(users)})",
-            description="\n".join(lines)[:4000],
-            color=0x58A6FF,
-        )
-        if len(users) > 25:
-            embed.set_footer(text=f"Showing top 25 of {len(users)} registered members.")
-        await interaction.followup.send(embed=embed, ephemeral=True)
+            if len(users) > 25:
+                embed.set_footer(text=f"Showing top 25 of {len(users)} registered members.")
+            await interaction.followup.send(embed=embed, ephemeral=True)
+        except Exception as exc:
+            logger.exception("Error in /admin-users: %s", exc)
+            await interaction.followup.send(f"Admin error: `{exc}`", ephemeral=True)
 
     @bot.tree.command(name="admin-inspect", description="[Admin] Inspect a member's oath, tasks, today's session, and Free Days.")
+    @app_commands.allowed_installs(guilds=True, users=True)
+    @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     @app_commands.describe(user="Member to inspect")
-    async def admin_inspect_cmd(interaction: discord.Interaction, user: discord.Member) -> None:
+    async def admin_inspect_cmd(interaction: discord.Interaction, user: discord.User) -> None:
         await interaction.response.defer(ephemeral=True)
         if not await _require_admin(interaction):
             return
 
-        u = await bot.db.get_user(user.id)
-        if u is None or not u.get("is_registered", False):
-            await interaction.followup.send(
-                f"{user.mention} is not registered yet.", ephemeral=True
+        try:
+            u = await bot.db.get_user(user.id)
+            if u is None or not u.get("is_registered", False):
+                await interaction.followup.send(
+                    f"{user.mention} (`{user.id}`) is not registered yet.", ephemeral=True
+                )
+                return
+
+            now = bot.now()
+            u = await bot.db.ensure_monthly_free_days(u, now)
+            session_date = now.strftime("%Y-%m-%d")
+            session = await bot.db.get_session(user.id, session_date)
+            tasks_list = await bot.db.get_user_tasks(user.id)
+
+            alias = u.get("display_name") or user.display_name or user.name
+            oath_text = u.get("oath") or "*(none)*"
+            c_rp = int(u.get("cycle_rp") or 0)
+            y_rp = int(u.get("year_rp") or 0)
+            c_rank = get_cycle_rank(c_rp)
+            fd_bal = int(u.get("free_days_balance") or 0)
+
+            if session is None:
+                sess_state = "not_started"
+                completed_lines = ["*(none)*"]
+                pending_lines = [f"• {t['title']}" for t in tasks_list] or ["*(none)*"]
+            else:
+                sess_state = f"{session.get('status', 'open')}" + (" (free-day)" if session.get("is_free_day") else "")
+                done_set = set(session.get("completed_ids_list") or [])
+                titles = session.get("task_titles_map") or {}
+                t_ids = session.get("task_ids_list") or []
+                completed_lines = [
+                    f"✅ {titles.get(tid, tid)}" for tid in t_ids if tid in done_set
+                ] or ["*(none)*"]
+                pending_lines = [
+                    f"⬜ {titles.get(tid, tid)}" for tid in t_ids if tid not in done_set
+                ] or ["*(none)*"]
+
+            embed = discord.Embed(
+                title=f"Admin Inspect — {alias}",
+                description=f"**Member:** {user.mention} (`{user.id}`)\n**Oath:** > *{oath_text}*",
+                color=c_rank.color_int,
             )
-            return
-
-        now = bot.now()
-        u = await bot.db.ensure_monthly_free_days(u, now)
-        session_date = now.strftime("%Y-%m-%d")
-        session = await bot.db.get_session(user.id, session_date)
-        tasks_list = await bot.db.get_user_tasks(user.id)
-
-        alias = u.get("display_name") or user.display_name
-        oath_text = u.get("oath") or "*(none)*"
-        c_rp = int(u.get("cycle_rp", 0))
-        y_rp = int(u.get("year_rp", 0))
-        c_rank = get_cycle_rank(c_rp)
-        fd_bal = int(u.get("free_days_balance") or 0)
-
-        if session is None:
-            sess_state = "not_started"
-            completed_lines = ["*(none)*"]
-            pending_lines = [f"• {t['title']}" for t in tasks_list] or ["*(none)*"]
-        else:
-            sess_state = f"{session.get('status', 'open')}" + (" (free-day)" if session.get("is_free_day") else "")
-            done_set = set(session["completed_ids_list"])
-            titles = session["task_titles_map"]
-            completed_lines = [
-                f"✅ {titles.get(tid, tid)}" for tid in session["task_ids_list"] if tid in done_set
-            ] or ["*(none)*"]
-            pending_lines = [
-                f"⬜ {titles.get(tid, tid)}" for tid in session["task_ids_list"] if tid not in done_set
-            ] or ["*(none)*"]
-
-        embed = discord.Embed(
-            title=f"Admin Inspect — {alias}",
-            description=f"**Member:** {user.mention}\n**Oath:** > *{oath_text}*",
-            color=c_rank.color_int,
-        )
-        embed.add_field(
-            name="Standing & Free Days",
-            value=(
-                f"**Rank:** {c_rank.name} (`{c_rp:,}` Cycle RP)\n"
-                f"**Year RP:** `{y_rp:,}` (Lv. {u.get('level', 1)})\n"
-                f"**Free Days Balance:** `{fd_bal}`"
-            ),
-            inline=False,
-        )
-        embed.add_field(
-            name=f"Active Non-Negotiables ({len(tasks_list)})",
-            value="\n".join(f"{i}. {t['title']}" for i, t in enumerate(tasks_list, 1))[:1024] or "*(none)*",
-            inline=False,
-        )
-        embed.add_field(
-            name=f"Today ({session_date}) — State: `{sess_state}`",
-            value=(
-                "**Completed:**\n" + "\n".join(completed_lines)[:450] + "\n\n"
-                "**Pending:**\n" + "\n".join(pending_lines)[:450]
-            ),
-            inline=False,
-        )
-        await interaction.followup.send(embed=embed, ephemeral=True)
+            embed.add_field(
+                name="Standing & Free Days",
+                value=(
+                    f"**Rank:** {c_rank.name} (`{c_rp:,}` Cycle RP)\n"
+                    f"**Year RP:** `{y_rp:,}` (Lv. {int(u.get('level') or 1)})\n"
+                    f"**Free Days Balance:** `{fd_bal}`"
+                ),
+                inline=False,
+            )
+            embed.add_field(
+                name=f"Active Non-Negotiables ({len(tasks_list)})",
+                value="\n".join(f"{i}. {t['title']}" for i, t in enumerate(tasks_list, 1))[:1024] or "*(none)*",
+                inline=False,
+            )
+            embed.add_field(
+                name=f"Today ({session_date}) — State: `{sess_state}`",
+                value=(
+                    "**Completed:**\n" + "\n".join(completed_lines)[:450] + "\n\n"
+                    "**Pending:**\n" + "\n".join(pending_lines)[:450]
+                ),
+                inline=False,
+            )
+            await interaction.followup.send(embed=embed, ephemeral=True)
+        except Exception as exc:
+            logger.exception("Error in /admin-inspect for %s: %s", user.id, exc)
+            await interaction.followup.send(f"Admin inspect error: `{exc}`", ephemeral=True)
 
     @bot.tree.command(name="admin-tasks", description="[Admin] View a member's non-negotiables, creation dates, and completion counts.")
+    @app_commands.allowed_installs(guilds=True, users=True)
+    @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     @app_commands.describe(user="Member whose tasks to inspect")
-    async def admin_tasks_cmd(interaction: discord.Interaction, user: discord.Member) -> None:
+    async def admin_tasks_cmd(interaction: discord.Interaction, user: discord.User) -> None:
         await interaction.response.defer(ephemeral=True)
         if not await _require_admin(interaction):
             return
 
-        u = await bot.db.get_user(user.id)
-        if u is None or not u.get("is_registered", False):
-            await interaction.followup.send(
-                f"{user.mention} is not registered yet.", ephemeral=True
+        try:
+            u = await bot.db.get_user(user.id)
+            if u is None or not u.get("is_registered", False):
+                await interaction.followup.send(
+                    f"{user.mention} (`{user.id}`) is not registered yet.", ephemeral=True
+                )
+                return
+
+            tasks_list = await bot.db.get_user_tasks(user.id)
+            done = int(u.get("tasks_done") or 0)
+            missed = int(u.get("tasks_missed") or 0)
+            days = int(u.get("days_logged") or 0)
+            sweeps = int(u.get("clean_sweeps") or 0)
+
+            lines = []
+            for idx, t in enumerate(tasks_list, start=1):
+                created = str(t.get("created_at") or t.get("$createdAt") or "")[:10]
+                lines.append(f"{idx}. **{t['title']}** *(added {created or 'unknown'})*")
+
+            embed = discord.Embed(
+                title=f"Admin Tasks — {u.get('display_name') or user.display_name}",
+                description="\n".join(lines)[:3800] if lines else "No active tasks.",
+                color=0x58A6FF,
             )
-            return
-
-        tasks_list = await bot.db.get_user_tasks(user.id)
-        done = int(u.get("tasks_done", 0))
-        missed = int(u.get("tasks_missed", 0))
-        days = int(u.get("days_logged", 0))
-        sweeps = int(u.get("clean_sweeps", 0))
-
-        lines = []
-        for idx, t in enumerate(tasks_list, start=1):
-            created = str(t.get("created_at") or t.get("$createdAt") or "")[:10]
-            lines.append(f"{idx}. **{t['title']}** *(added {created or 'unknown'})*")
-
-        embed = discord.Embed(
-            title=f"Admin Tasks — {u.get('display_name') or user.display_name}",
-            description="\n".join(lines)[:3800] if lines else "No active tasks.",
-            color=0x58A6FF,
-        )
-        embed.add_field(
-            name="Lifetime Completion Counts",
-            value=(
-                f"**Done:** {done:,} • **Missed:** {missed:,} • "
-                f"**Days Logged:** {days:,} • **Clean Sweeps:** {sweeps:,}"
-            ),
-            inline=False,
-        )
-        await interaction.followup.send(embed=embed, ephemeral=True)
+            embed.add_field(
+                name="Lifetime Completion Counts",
+                value=(
+                    f"**Done:** {done:,} • **Missed:** {missed:,} • "
+                    f"**Days Logged:** {days:,} • **Clean Sweeps:** {sweeps:,}"
+                ),
+                inline=False,
+            )
+            await interaction.followup.send(embed=embed, ephemeral=True)
+        except Exception as exc:
+            logger.exception("Error in /admin-tasks for %s: %s", user.id, exc)
+            await interaction.followup.send(f"Admin tasks error: `{exc}`", ephemeral=True)
 
     @bot.tree.command(name="admin-adjust", description="[Admin] Apply manual delta adjustments to a member's RP or Free Days.")
+    @app_commands.allowed_installs(guilds=True, users=True)
+    @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     @app_commands.describe(
         user="Member to adjust",
         cycle_rp="Cycle RP delta (e.g. 500 or -500)",
@@ -1600,7 +1621,7 @@ def register_commands(bot: YearArcBot) -> None:
     )
     async def admin_adjust_cmd(
         interaction: discord.Interaction,
-        user: discord.Member,
+        user: discord.User,
         cycle_rp: int = 0,
         full_year_rp: int = 0,
         free_days: int = 0,
@@ -1616,41 +1637,45 @@ def register_commands(bot: YearArcBot) -> None:
             )
             return
 
-        before = await bot.db.get_user(user.id)
-        if before is None or not before.get("is_registered", False):
-            await interaction.followup.send(
-                f"{user.mention} is not registered yet.", ephemeral=True
+        try:
+            before = await bot.db.get_user(user.id)
+            if before is None or not before.get("is_registered", False):
+                await interaction.followup.send(
+                    f"{user.mention} (`{user.id}`) is not registered yet.", ephemeral=True
+                )
+                return
+
+            after = await bot.db.admin_adjust_user(
+                user.id,
+                cycle_rp_delta=cycle_rp,
+                year_rp_delta=full_year_rp,
+                free_days_delta=free_days,
             )
-            return
+            if after is None:
+                await interaction.followup.send("User not found.", ephemeral=True)
+                return
 
-        after = await bot.db.admin_adjust_user(
-            user.id,
-            cycle_rp_delta=cycle_rp,
-            year_rp_delta=full_year_rp,
-            free_days_delta=free_days,
-        )
-        if after is None:
-            await interaction.followup.send("User not found.", ephemeral=True)
-            return
+            bot.invalidate_user_cache(user.id)
+            logger.info(
+                "Admin %s adjusted %s (%s): cycle_rp=%+d, year_rp=%+d, free_days=%+d",
+                interaction.user.id,
+                user.id,
+                user.name,
+                cycle_rp,
+                full_year_rp,
+                free_days,
+            )
 
-        bot.invalidate_user_cache(user.id)
-        logger.info(
-            "Admin %s adjusted %s (%s): cycle_rp=%+d, year_rp=%+d, free_days=%+d",
-            interaction.user.id,
-            user.id,
-            user.name,
-            cycle_rp,
-            full_year_rp,
-            free_days,
-        )
-
-        await interaction.followup.send(
-            f"Adjusted {user.mention}:\n"
-            f"• **Cycle RP:** `{int(before.get('cycle_rp', 0)):,}` → **`{int(after.get('cycle_rp', 0)):,}`** (`{cycle_rp:+,}`)\n"
-            f"• **Year RP:** `{int(before.get('year_rp', 0)):,}` → **`{int(after.get('year_rp', 0)):,}`** (`{full_year_rp:+,}`) • Lv. **{after.get('level', 1)}**\n"
-            f"• **Free Days:** `{int(before.get('free_days_balance') or 0)}` → **`{int(after.get('free_days_balance') or 0)}`** (`{free_days:+d}`)",
-            ephemeral=True,
-        )
+            await interaction.followup.send(
+                f"Adjusted {user.mention}:\n"
+                f"• **Cycle RP:** `{int(before.get('cycle_rp') or 0):,}` → **`{int(after.get('cycle_rp') or 0):,}`** (`{cycle_rp:+,}`)\n"
+                f"• **Year RP:** `{int(before.get('year_rp') or 0):,}` → **`{int(after.get('year_rp') or 0):,}`** (`{full_year_rp:+,}`) • Lv. **{after.get('level', 1)}**\n"
+                f"• **Free Days:** `{int(before.get('free_days_balance') or 0)}` → **`{int(after.get('free_days_balance') or 0)}`** (`{free_days:+d}`)",
+                ephemeral=True,
+            )
+        except Exception as exc:
+            logger.exception("Error in /admin-adjust for %s: %s", user.id, exc)
+            await interaction.followup.send(f"Admin adjust error: `{exc}`", ephemeral=True)
 
 
 def main() -> None:
