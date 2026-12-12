@@ -421,33 +421,112 @@ class AppwriteDB:
     async def replace_user_tasks(
         self, user_id: int | str, new_titles: list[str], now: datetime
     ) -> list[dict[str, Any]]:
-        """Sync a user's daily non-negotiables to match new_titles, preserving unchanged rows."""
+        """Sync a user's daily non-negotiables to match new_titles in order, preserving unchanged rows."""
         uid = str(user_id)
         existing = await self.get_user_tasks(uid)
         table_id = await self._resolve_table_id(TASKS_TABLE)
 
-        desired_lower = {t.strip().lower() for t in new_titles if t.strip()}
-        existing_lower: set[str] = set()
-
+        existing_by_key: dict[str, dict[str, Any]] = {}
         for row in existing:
             key = row["title"].strip().lower()
-            if key not in desired_lower or key in existing_lower:
+            if key not in existing_by_key:
+                existing_by_key[key] = row
+            else:
                 await asyncio.to_thread(
                     self.tables.delete_row,
                     database_id=self.db_id,
                     table_id=table_id,
                     row_id=row["$id"],
                 )
-            else:
-                existing_lower.add(key)
 
+        desired_keys: set[str] = set()
+        clean_desired: list[str] = []
         for title in new_titles:
             clean = title.strip()
-            if clean and clean.lower() not in existing_lower:
-                await self.add_task(uid, clean, now)
-                existing_lower.add(clean.lower())
+            key = clean.lower()
+            if clean and key not in desired_keys:
+                desired_keys.add(key)
+                clean_desired.append(clean)
 
-        return await self.get_user_tasks(uid)
+        for key, row in existing_by_key.items():
+            if key not in desired_keys:
+                await asyncio.to_thread(
+                    self.tables.delete_row,
+                    database_id=self.db_id,
+                    table_id=table_id,
+                    row_id=row["$id"],
+                )
+
+        ordered_tasks: list[dict[str, Any]] = []
+        for clean in clean_desired:
+            key = clean.lower()
+            if key in existing_by_key:
+                ordered_tasks.append(existing_by_key[key])
+            else:
+                created = await self.add_task(uid, clean, now)
+                ordered_tasks.append(created)
+
+        return ordered_tasks
+
+    async def sync_open_session_tasks(
+        self,
+        user_id: int | str,
+        session_date: str,
+        updated_tasks: list[dict[str, Any]],
+    ) -> dict[str, Any] | None:
+        """Live-sync an open session for session_date with updated_tasks, preserving valid completions."""
+        session = await self.get_session(user_id, session_date)
+        if session is None or session.get("status") != "open":
+            return None
+
+        old_completed_ids = set(session["completed_ids_list"])
+        old_titles_map = session["task_titles_map"]
+        old_proofs_map = session["proof_urls_map"]
+
+        completed_by_norm_title: dict[str, str] = {}
+        for tid in old_completed_ids:
+            norm = old_titles_map.get(tid, "").strip().lower()
+            if norm and norm not in completed_by_norm_title:
+                completed_by_norm_title[norm] = old_proofs_map.get(tid, "")
+
+        new_task_ids: list[str] = []
+        new_task_titles: dict[str, str] = {}
+        new_completed_ids: list[str] = []
+        new_proof_urls: dict[str, str] = {}
+
+        for t in updated_tasks:
+            tid = t["$id"]
+            title = t["title"].strip()
+            norm = title.lower()
+            new_task_ids.append(tid)
+            new_task_titles[tid] = title
+
+            if tid in old_completed_ids:
+                new_completed_ids.append(tid)
+                if tid in old_proofs_map:
+                    new_proof_urls[tid] = old_proofs_map[tid]
+                elif norm in completed_by_norm_title:
+                    new_proof_urls[tid] = completed_by_norm_title[norm]
+            elif norm in completed_by_norm_title:
+                new_completed_ids.append(tid)
+                new_proof_urls[tid] = completed_by_norm_title[norm]
+
+        # Clamp to updated task list length
+        new_completed_ids = new_completed_ids[: len(new_task_ids)]
+
+        row = await asyncio.to_thread(
+            self.tables.update_row,
+            database_id=self.db_id,
+            table_id=await self._resolve_table_id(SESSIONS_TABLE),
+            row_id=session["$id"],
+            data={
+                "task_ids": json.dumps(new_task_ids),
+                "task_titles": json.dumps(new_task_titles),
+                "completed_ids": json.dumps(new_completed_ids),
+                "proof_urls": json.dumps(new_proof_urls),
+            },
+        )
+        return self._hydrate_session(_row_to_dict(row))
 
     # ------------------------------------------------------------------
     # Daily Sessions

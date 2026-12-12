@@ -779,15 +779,33 @@ def register_commands(bot: YearArcBot) -> None:
                 )
                 return
 
-            updated_tasks = await bot.db.replace_user_tasks(
-                modal_interaction.user.id, deduped, bot.now()
-            )
-            bot.invalidate_user_cache(modal_interaction.user.id)
+            now = bot.now()
+            session_date = now.strftime("%Y-%m-%d")
+            async with bot.get_user_lock(modal_interaction.user.id):
+                updated_tasks = await bot.db.replace_user_tasks(
+                    modal_interaction.user.id, deduped, now
+                )
+                synced_session = await bot.db.sync_open_session_tasks(
+                    modal_interaction.user.id, session_date, updated_tasks
+                )
+                bot.invalidate_user_cache(modal_interaction.user.id)
+                bot._tasks_cache[modal_interaction.user.id] = (py_time.monotonic(), updated_tasks)
+                if synced_session is not None:
+                    bot._session_cache[(modal_interaction.user.id, session_date)] = (
+                        py_time.monotonic(),
+                        synced_session,
+                    )
 
             lines = [f"{idx}. **{t['title']}**" for idx, t in enumerate(updated_tasks, start=1)]
+            desc = "\n".join(lines)
+            if synced_session is not None:
+                done_cnt = len(synced_session["completed_ids_list"])
+                total_cnt = len(synced_session["task_ids_list"])
+                desc += f"\n\n🔄 Today's open session was synced (**{done_cnt}/{total_cnt}** completed)."
+
             embed = discord.Embed(
                 title=f"Daily Non-Negotiables Updated ({len(updated_tasks)})",
-                description="\n".join(lines),
+                description=desc,
                 color=0x3FB950,
             )
             await modal_interaction.followup.send(embed=embed, ephemeral=True)
