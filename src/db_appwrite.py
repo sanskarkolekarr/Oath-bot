@@ -686,6 +686,26 @@ class AppwriteDB:
         )
         return self._hydrate_session(_row_to_dict(row))
 
+    async def unmark_task_done(
+        self, session: dict[str, Any], task_id: str
+    ) -> dict[str, Any]:
+        """Unmark a completed task in today's open session and remove its proof URL."""
+        completed_ids = [tid for tid in session["completed_ids_list"] if tid != task_id]
+        proof_urls = dict(session["proof_urls_map"])
+        proof_urls.pop(task_id, None)
+
+        row = await asyncio.to_thread(
+            self.tables.update_row,
+            database_id=self.db_id,
+            table_id=await self._resolve_table_id(SESSIONS_TABLE),
+            row_id=session["$id"],
+            data={
+                "completed_ids": json.dumps(completed_ids),
+                "proof_urls": json.dumps(proof_urls),
+            },
+        )
+        return self._hydrate_session(_row_to_dict(row))
+
     async def close_session_and_update_user(
         self,
         user: dict[str, Any],

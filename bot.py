@@ -884,26 +884,20 @@ def register_commands(bot: YearArcBot) -> None:
             )
             await interaction.followup.send(embed=embed, ephemeral=True)
 
-    @bot.tree.command(name="done", description="Mark a daily task complete with mandatory image proof.")
+    @bot.tree.command(name="done", description="Mark a daily task complete (or replace proof) with an image.")
     @app_commands.describe(
         task="Pick a task from the dropdown (or type its name)",
-        proof="Image proof attachment (required)",
+        proof="Image proof attachment (required; attach new image to replace existing proof)",
     )
     @app_commands.autocomplete(task=open_session_task_autocomplete)
     async def done_cmd(
         interaction: discord.Interaction,
         task: str,
-        proof: discord.Attachment,
+        proof: discord.Attachment | None = None,
     ) -> None:
         await interaction.response.defer(ephemeral=False)
         async with bot.get_user_lock(interaction.user.id):
             if await _require_registered(bot, interaction) is None:
-                return
-            if not proof.content_type or not proof.content_type.startswith("image/"):
-                await interaction.followup.send(
-                    "**No valid image = no tick.** Please attach a valid image (`image/*`).",
-                    ephemeral=True,
-                )
                 return
 
             now = bot.now()
@@ -940,18 +934,38 @@ def register_commands(bot: YearArcBot) -> None:
                     ephemeral=True,
                 )
                 return
-            if clean_tid in session["completed_ids_list"]:
+
+            task_title = titles_map.get(clean_tid, clean_tid)
+            is_already_done = clean_tid in session["completed_ids_list"]
+
+            if proof is None:
+                if is_already_done:
+                    await interaction.followup.send(
+                        f"**{task_title}** is already marked complete for today. Attach a new image to replace the proof.",
+                        ephemeral=True,
+                    )
+                else:
+                    await interaction.followup.send(
+                        "**No valid image = no tick.** Please attach a valid image (`image/*`).",
+                        ephemeral=True,
+                    )
+                return
+
+            if not proof.content_type or not proof.content_type.startswith("image/"):
                 await interaction.followup.send(
-                    f"**{titles_map.get(clean_tid, clean_tid)}** is already marked complete for today.",
+                    "**No valid image = no tick.** Please attach a valid image (`image/*`).",
                     ephemeral=True,
                 )
                 return
 
             image_bytes = await proof.read()
-            task_title = session["task_titles_map"].get(clean_tid, clean_tid)
             filename = proof.filename or "proof.png"
 
-            done_count = len(session["completed_ids_list"]) + 1
+            done_count = (
+                len(session["completed_ids_list"])
+                if is_already_done
+                else len(session["completed_ids_list"]) + 1
+            )
             total_count = len(session["task_ids_list"])
 
             proof_channel = bot.get_channel_or_fallback(
@@ -961,13 +975,19 @@ def register_commands(bot: YearArcBot) -> None:
 
             if proof_channel is not None:
                 ch_file = discord.File(io.BytesIO(image_bytes), filename=filename)
+                embed_title = (
+                    f"🔄 Updated Proof — {task_title}"
+                    if is_already_done
+                    else f"✅ {task_title}"
+                )
                 ch_embed = discord.Embed(
-                    title=f"✅ {task_title}",
+                    title=embed_title,
                     description=(
                         f"**Member:** {interaction.user.mention}\n"
                         f"**Progress:** **{done_count}/{total_count}** • {session_date}"
+                        + ("\n*Replacement proof submitted.*" if is_already_done else "")
                     ),
-                    color=0x3FB950,
+                    color=0x7AA2F7 if is_already_done else 0x3FB950,
                 )
                 ch_embed.set_image(url=f"attachment://{filename}")
                 sent_msg = await proof_channel.send(embed=ch_embed, file=ch_file)
@@ -978,9 +998,92 @@ def register_commands(bot: YearArcBot) -> None:
 
             updated_session = await bot.db.mark_task_done(session, clean_tid, posted_url)
             bot._session_cache[(interaction.user.id, session_date)] = (py_time.monotonic(), updated_session)
+            actual_done = len(updated_session["completed_ids_list"])
+
+            if is_already_done:
+                await interaction.followup.send(
+                    f"🔄 Proof updated for **{task_title}** — **{actual_done}/{total_count}** tasks completed."
+                )
+            else:
+                await interaction.followup.send(
+                    f"✅ Task logged — **{actual_done}/{total_count}** tasks completed."
+                )
+
+    async def completed_session_task_autocomplete(
+        interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        try:
+            session_date = bot.now().strftime("%Y-%m-%d")
+            session = await bot.get_cached_session(interaction.user.id, session_date)
+            if not session or session.get("status") != "open":
+                return []
+            q = current.lower().strip()
+            titles = session["task_titles_map"]
+            choices: list[app_commands.Choice[str]] = []
+            for tid in session["completed_ids_list"]:
+                title = titles.get(tid, tid)
+                if not q or q in title.lower() or q in tid.lower():
+                    choices.append(app_commands.Choice(name=f"✅ {title}"[:100], value=tid))
+                if len(choices) >= 25:
+                    break
+            return choices
+        except Exception:
+            logger.exception("Error in completed_session_task_autocomplete")
+            return []
+
+    @bot.tree.command(name="undone", description="Unmark a completed task in today's open session before /logout.")
+    @app_commands.describe(task="Pick the completed task to unmark")
+    @app_commands.autocomplete(task=completed_session_task_autocomplete)
+    async def undone_cmd(interaction: discord.Interaction, task: str) -> None:
+        await interaction.response.defer(ephemeral=True)
+        async with bot.get_user_lock(interaction.user.id):
+            if await _require_registered(bot, interaction) is None:
+                return
+
+            now = bot.now()
+            session_date = now.strftime("%Y-%m-%d")
+            session = await bot.db.get_session(interaction.user.id, session_date)
+            if session is None:
+                await interaction.followup.send(
+                    "You have not checked in today. Run `/checkin` first.",
+                    ephemeral=True,
+                )
+                return
+            if session.get("status") == "closed":
+                await interaction.followup.send(
+                    f"Today's session (**{session_date}**) is already closed. Run `/unlogout` first.",
+                    ephemeral=True,
+                )
+                return
+
+            query = task.strip()
+            titles_map = session["task_titles_map"]
+            clean_tid: str | None = None
+            if query in session["task_ids_list"]:
+                clean_tid = query
+            else:
+                q_norm = _normalize_task_query(query)
+                for tid in session["task_ids_list"]:
+                    if _normalize_task_query(titles_map.get(tid, "")) == q_norm:
+                        clean_tid = tid
+                        break
+
+            if clean_tid is None or clean_tid not in session["completed_ids_list"]:
+                await interaction.followup.send(
+                    f"Task `{task}` is not currently marked complete in today's session.",
+                    ephemeral=True,
+                )
+                return
+
+            updated_session = await bot.db.unmark_task_done(session, clean_tid)
+            bot._session_cache[(interaction.user.id, session_date)] = (py_time.monotonic(), updated_session)
+            done_count = len(updated_session["completed_ids_list"])
+            total_count = len(updated_session["task_ids_list"])
+            task_title = titles_map.get(clean_tid, clean_tid)
 
             await interaction.followup.send(
-                f"✅ Task logged — **{done_count}/{total_count}** tasks completed."
+                f"↩️ Unmarked **{task_title}** back to incomplete. Progress: **{done_count}/{total_count}**.",
+                ephemeral=True,
             )
 
     @bot.tree.command(name="logout", description="Close today's session, calculate RP, and post your day summary.")
