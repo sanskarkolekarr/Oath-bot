@@ -11,7 +11,7 @@ from typing import Any
 
 from PIL import Image, ImageDraw, ImageFont
 
-from src.ranks import CycleInfo, RankTier, get_next_cycle_rank
+from src.ranks import YEAR_OATHKEEPER_RP, CycleInfo, RankTier, get_next_cycle_rank
 
 # Sleek obsidian / silver palette matching bot.jpg
 BG_COLOR = "#090A0D"
@@ -472,6 +472,7 @@ def render_profile_card(
     avatar_bytes: bytes | None = None,
     is_free_day: bool = False,
     free_days_balance: int | None = None,
+    level_progress: tuple[int, int] | None = None,
 ) -> io.BytesIO:
     """Render the /profile player stat card as a PNG BytesIO buffer."""
     has_oath = bool(oath and _sanitize_text(oath).strip())
@@ -499,9 +500,12 @@ def render_profile_card(
 
     safe_name = _truncate_text(draw, display_name, f_title, 460)
     draw.text((name_x, 44), safe_name, font=f_title, fill=TEXT_PRIMARY)
+    lvl_sub = f"Level {level}"
+    if level_progress is not None:
+        lvl_sub += f" ({level_progress[0]:,}/{level_progress[1]:,} RP)"
     draw.text(
         (name_x, 84),
-        f"Level {level}  •  {cycle_info.label} • Day {cycle_info.day_in_cycle}/{cycle_info.total_days} ({cycle_info.phase})",
+        f"{lvl_sub}  •  {cycle_info.label} • Day {cycle_info.day_in_cycle}/{cycle_info.total_days} ({cycle_info.phase})",
         font=f_sub,
         fill=TEXT_MUTED,
     )
@@ -565,7 +569,7 @@ def render_profile_card(
     draw.rounded_rectangle([rx0, y_cursor, width - 48, y_cursor + 144], radius=14, fill=PANEL_ALT, outline=BORDER_COLOR, width=1)
     draw.text((rx0 + 20, y_cursor + 16), "FULL-YEAR STANDING", font=f_label, fill=TEXT_MUTED)
     draw.text((rx0 + 20, y_cursor + 38), year_rank.name, font=f_val, fill=year_rank.color_hex)
-    draw.text((rx0 + 20, y_cursor + 74), f"{year_rp:,} Year RP", font=f_sub, fill=TEXT_PRIMARY)
+    draw.text((rx0 + 20, y_cursor + 74), f"{year_rp:,} / {YEAR_OATHKEEPER_RP:,} Year RP", font=f_sub, fill=TEXT_PRIMARY)
     _draw_rank_emblem(draw, width - 48 - 54, y_cursor + 56, 66, year_rank.name, year_rank.color_hex)
     next_msg = f"Next Cycle Tier: {next_tier.name} ({needed:,} RP)" if next_tier else "Max Cycle Tier Reached"
     draw.text((rx0 + 20, y_cursor + 108), next_msg, font=f_label, fill=TEXT_MUTED)

@@ -30,11 +30,20 @@ from src.ranks import (
     OATHKEEPER_MIN_RP,
     CycleInfo,
     calculate_day_rp,
+    calculate_day_rp_breakdown,
     calculate_level,
     get_cycle_info,
     get_cycle_rank,
     get_year_rank,
 )
+
+
+def get_user_level_rp(user: dict[str, Any]) -> int:
+    """Return lifetime level_rp, falling back to year_rp for legacy rows."""
+    raw = user.get("level_rp")
+    if raw is None:
+        return max(0, int(user.get("year_rp") or 0))
+    return max(0, int(raw))
 
 logger = logging.getLogger(__name__)
 
@@ -193,6 +202,7 @@ class AppwriteDB:
             "display_name": display_name or username or uid,
             "cycle_rp": 0,
             "year_rp": 0,
+            "level_rp": 0,
             "level": 1,
             "locked_rank": None,
             "tasks_done": 0,
@@ -356,7 +366,8 @@ class AppwriteDB:
 
         new_cycle_rp = max(0, int(user.get("cycle_rp") or 0) + cycle_rp_delta)
         new_year_rp = max(0, int(user.get("year_rp") or 0) + year_rp_delta)
-        new_level = calculate_level(new_year_rp)
+        level_rp = get_user_level_rp(user)
+        new_level = calculate_level(level_rp)
         new_free_days = max(0, int(user.get("free_days_balance") or 0) + free_days_delta)
 
         row = await asyncio.to_thread(
@@ -367,6 +378,7 @@ class AppwriteDB:
             data={
                 "cycle_rp": new_cycle_rp,
                 "year_rp": new_year_rp,
+                "level_rp": level_rp,
                 "level": new_level,
                 "free_days_balance": new_free_days,
             },
@@ -692,23 +704,25 @@ class AppwriteDB:
         missed_count = max(0, total_tasks - completed_count)
         is_free_day = bool(session.get("is_free_day", False))
 
-        completion_pct, earned_rp = calculate_day_rp(
+        completion_pct, earned_rp, missed_penalty, net_rp = calculate_day_rp_breakdown(
             completed_count, total_tasks, is_free_day=is_free_day
         )
         is_clean_sweep = total_tasks > 0 and completed_count == total_tasks
 
         prev_cycle_rp = int(user.get("cycle_rp", 0))
         prev_year_rp = int(user.get("year_rp", 0))
-        prev_level = int(user.get("level", 1))
+        prev_level_rp = get_user_level_rp(user)
+        prev_level = calculate_level(prev_level_rp)
         prev_tasks_done = int(user.get("tasks_done", 0))
         prev_tasks_missed = int(user.get("tasks_missed", 0))
         prev_days_logged = int(user.get("days_logged", 0))
         prev_clean_sweeps = int(user.get("clean_sweeps", 0))
         prev_rank_name = user.get("locked_rank") or get_cycle_rank(prev_cycle_rp).name
 
-        new_year_rp = max(0, prev_year_rp + earned_rp)
-        new_level = calculate_level(new_year_rp)
-        new_cycle_rp = max(0, prev_cycle_rp + earned_rp)
+        new_level_rp = prev_level_rp + earned_rp
+        new_level = calculate_level(new_level_rp)
+        new_year_rp = max(0, prev_year_rp + net_rp)
+        new_cycle_rp = max(0, prev_cycle_rp + net_rp)
         effective_rank = get_cycle_rank(new_cycle_rp)
         new_locked_rank = None
 
@@ -717,11 +731,16 @@ class AppwriteDB:
         snapshot = {
             "prev_cycle_rp": prev_cycle_rp,
             "prev_year_rp": prev_year_rp,
+            "prev_level_rp": prev_level_rp,
             "prev_level": prev_level,
             "prev_tasks_done": prev_tasks_done,
             "prev_tasks_missed": prev_tasks_missed,
             "prev_days_logged": prev_days_logged,
             "prev_clean_sweeps": prev_clean_sweeps,
+            "earned_rp": earned_rp,
+            "missed_penalty": missed_penalty,
+            "net_rp": net_rp,
+            "level_rp_delta": earned_rp,
             "cycle_rp_delta": new_cycle_rp - prev_cycle_rp,
             "full_year_rp_delta": new_year_rp - prev_year_rp,
             "level_delta": new_level - prev_level,
@@ -739,7 +758,7 @@ class AppwriteDB:
                 "status": "closed",
                 "logged_out_at": now.isoformat(),
                 "completion_pct": completion_pct,
-                "earned_rp": earned_rp,
+                "earned_rp": net_rp,
                 "last_logout_snapshot": json.dumps(snapshot),
             },
         )
@@ -752,6 +771,7 @@ class AppwriteDB:
             data={
                 "cycle_rp": new_cycle_rp,
                 "year_rp": new_year_rp,
+                "level_rp": new_level_rp,
                 "level": new_level,
                 "locked_rank": new_locked_rank,
                 "tasks_done": prev_tasks_done + completed_count,
@@ -768,7 +788,10 @@ class AppwriteDB:
             "missed_count": missed_count,
             "total_tasks": total_tasks,
             "completion_pct": completion_pct,
-            "earned_rp": earned_rp,
+            "earned_rp": net_rp,
+            "gross_earned_rp": earned_rp,
+            "missed_penalty": missed_penalty,
+            "net_rp": net_rp,
             "is_clean_sweep": is_clean_sweep,
             "is_free_day": is_free_day,
             "effective_rank": effective_rank,
@@ -789,13 +812,15 @@ class AppwriteDB:
 
         cycle_delta = int(snap.get("cycle_rp_delta", 0))
         year_delta = int(snap.get("full_year_rp_delta", 0))
+        level_delta = int(snap.get("level_rp_delta", snap.get("earned_rp", 0)))
         done_delta = int(snap.get("completed_count", 0))
         missed_delta = int(snap.get("missed_count", 0))
         sweep_delta = 1 if snap.get("is_clean_sweep") else 0
 
         rolled_cycle_rp = max(0, int(user.get("cycle_rp", 0)) - cycle_delta)
         rolled_year_rp = max(0, int(user.get("year_rp", 0)) - year_delta)
-        rolled_level = calculate_level(rolled_year_rp)
+        rolled_level_rp = max(0, get_user_level_rp(user) - level_delta)
+        rolled_level = calculate_level(rolled_level_rp)
 
         updated_user_row = await asyncio.to_thread(
             self.tables.update_row,
@@ -805,6 +830,7 @@ class AppwriteDB:
             data={
                 "cycle_rp": rolled_cycle_rp,
                 "year_rp": rolled_year_rp,
+                "level_rp": rolled_level_rp,
                 "level": rolled_level,
                 "tasks_done": max(0, int(user.get("tasks_done", 0)) - done_delta),
                 "tasks_missed": max(0, int(user.get("tasks_missed", 0)) - missed_delta),
@@ -1048,7 +1074,7 @@ class AppwriteDB:
                         },
                     )
                     reset_data["year_rp"] = 0
-                    reset_data["level"] = 1
+                    # level & level_rp NEVER reset at year-end
 
                 await asyncio.to_thread(
                     self.tables.update_row,

@@ -22,10 +22,11 @@ from src.cards import (
     warm_card_assets,
 )
 from src.config import ADMIN_USER_ID, MIN_DAILY_TASKS, Config
-from src.db_appwrite import AppwriteDB
+from src.db_appwrite import AppwriteDB, get_user_level_rp
 from src.ranks import (
     CycleInfo,
     calculate_level,
+    calculate_level_progress,
     get_cycle_info,
     get_cycle_rank,
     get_rank_by_name,
@@ -190,7 +191,7 @@ class YearArcBot(commands.Bot):
             oath_text = u.get("oath") or "Show up every day."
             cycle_rp = int(u.get("cycle_rp", 0))
             year_rp = int(u.get("year_rp", 0))
-            level = calculate_level(year_rp)
+            level = calculate_level(get_user_level_rp(u))
             c_rank = (
                 get_rank_by_name(u["locked_rank"])
                 if u.get("locked_rank")
@@ -410,14 +411,20 @@ async def _require_registered(
 
 
 async def _require_admin(interaction: discord.Interaction) -> bool:
-    """Strictly restrict admin commands to ADMIN_USER_ID (1442460865285853315)."""
-    if str(interaction.user.id) != str(ADMIN_USER_ID):
+    """Strictly restrict admin commands to ADMIN_USER_ID (1352655456622870528)."""
+    if str(interaction.user.id).strip() != str(ADMIN_USER_ID):
         if interaction.response.is_done():
             await interaction.followup.send("Unauthorized.", ephemeral=True)
         else:
             await interaction.response.send_message("Unauthorized.", ephemeral=True)
         return False
     return True
+
+
+def _normalize_task_query(raw: str) -> str:
+    """Strip leading status emojis (⬜, ✅, ☑️, ✔, etc.) and whitespace."""
+    cleaned = re.sub(r"^(?:[\s⬜✅☑️✔️✔❌]+)+", "", raw or "")
+    return cleaned.strip().lower()
 
 
 def _parse_task_input(raw: str) -> list[str]:
@@ -492,20 +499,20 @@ def register_commands(bot: YearArcBot) -> None:
             inline=False,
         )
         embed.add_field(
-            name="3. RP Math & Non-Negotiables",
+            name="3. RP Math & 3 Progression Tracks",
             value=(
-                f"• Minimum **{MIN_DAILY_TASKS}** daily non-negotiables (`/edit-task` to view & update).\n"
-                "• **10 RP per 1%** completion (**1 RP per 0.1%**; 100% = **1,000 RP/day**).\n"
-                "• **Level:** `(year_rp // 1000) + 1`."
+                f"• Minimum **{MIN_DAILY_TASKS}** daily non-negotiables (`/edit-task` live-syncs open sessions).\n"
+                "• **Daily RP:** `+10 RP` per `1%` completed, `-5 RP` per `1%` missed (`0` penalty on Free Days).\n"
+                "• **Level (Lifetime Prestige):** Gains `+10 RP` per `1%` done (never deducted, never resets; progressive curve capped at `14,250 RP`/lvl from Lv. 50+).\n"
+                "• **Cycle Rank:** Net RP across 4-month cycles (`85,000+` = **Oathkeeper**; resets Jan 1, May 1, Sep 1).\n"
+                "• **Full-Year Rank:** Net RP across the calendar year (`255,000+` = Yearly **Oathkeeper**; resets Jan 1)."
             ),
             inline=False,
         )
         embed.add_field(
-            name="4. 4-Month Cycles & Commands",
+            name="4. Stats & Recovery",
             value=(
-                "• **3 Cycles/Year:** Jan–Apr, May–Aug, Sep–Dec.\n"
-                "• **Continuous Climb:** Earn both Cycle RP (**Initiate 1** → **Oathkeeper 85,000+ RP**) and Full-Year RP every day across all 4 months of each cycle.\n"
-                "• **Stats:** `/leaderboard`, `/profile [member]`, `/history [member]`."
+                "• `/leaderboard`, `/profile [member]`, `/history [member]`, `/unlogout` (same-day before `00:00` IST)."
             ),
             inline=False,
         )
@@ -921,9 +928,9 @@ def register_commands(bot: YearArcBot) -> None:
             if query in session["task_ids_list"]:
                 clean_tid = query
             else:
-                q_lower = query.lower()
+                q_norm = _normalize_task_query(query)
                 for tid in session["task_ids_list"]:
-                    if titles_map.get(tid, "").strip().lower() == q_lower:
+                    if _normalize_task_query(titles_map.get(tid, "")) == q_norm:
                         clean_tid = tid
                         break
 
@@ -1193,7 +1200,7 @@ def register_commands(bot: YearArcBot) -> None:
                 accent = "#3FB950"
             else:
                 primary = f"{year_rp:,} RP"
-                secondary = f"{y_rank.name} • Lv.{calculate_level(year_rp)}"
+                secondary = f"{y_rank.name} • Lv.{calculate_level(get_user_level_rp(u))}"
                 accent = y_rank.color_hex
 
             entries.append(
@@ -1245,7 +1252,7 @@ def register_commands(bot: YearArcBot) -> None:
 
         cycle_rp = int(user.get("cycle_rp", 0))
         year_rp = int(user.get("year_rp", 0))
-        level = calculate_level(year_rp)
+        level, rp_into_level, rp_for_next = calculate_level_progress(get_user_level_rp(user))
         is_locked = bool(user.get("locked_rank"))
         c_rank = get_rank_by_name(user["locked_rank"]) if is_locked else get_cycle_rank(cycle_rp)
         y_rank = get_year_rank(year_rp)
@@ -1278,6 +1285,7 @@ def register_commands(bot: YearArcBot) -> None:
             avatar_bytes=avatar_bytes,
             is_free_day=is_free_day_today,
             free_days_balance=free_days_bal,
+            level_progress=(rp_into_level, rp_for_next),
         )
         file = discord.File(card_buf, filename=f"profile_{target.id}.png")
         await interaction.followup.send(file=file)
@@ -1311,7 +1319,7 @@ def register_commands(bot: YearArcBot) -> None:
             description=(
                 f"**Current ({cycle_info.cycle_key} • {cycle_info.phase}):** "
                 f"{c_rank.name} ({cycle_rp:,} RP)\n"
-                f"**Full-Year Standing:** {y_rank.name} ({year_rp:,} RP) • Lv. {calculate_level(year_rp)}"
+                f"**Full-Year Standing:** {y_rank.name} ({year_rp:,} RP) • Lv. {calculate_level(get_user_level_rp(user))}"
             ),
             color=c_rank.color_int,
         )

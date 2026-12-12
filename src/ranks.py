@@ -109,28 +109,60 @@ def get_year_rank(year_rp: int) -> RankTier:
     return _lookup_rank(max(0, year_rp), YEAR_RANKS)
 
 
-def calculate_level(year_rp: int) -> int:
-    """Calculate user level from cumulative annual RP."""
-    return (max(0, year_rp) // 1000) + 1
+BASE_LEVEL_RP = 2_000
+STEP_RP = 250
+MAX_SCALING_LEVEL = 50
+YEAR_OATHKEEPER_RP = 255_000
+
+
+def rp_for_next_level(level: int) -> int:
+    """RP required to advance from `level` to `level + 1` (capped at Level 50)."""
+    lvl = max(1, level)
+    if lvl < MAX_SCALING_LEVEL:
+        return BASE_LEVEL_RP + (lvl - 1) * STEP_RP
+    return BASE_LEVEL_RP + (MAX_SCALING_LEVEL - 1) * STEP_RP
+
+
+def calculate_level_progress(level_rp: int) -> tuple[int, int, int]:
+    """Return (level, rp_into_current_level, rp_needed_for_next_level)."""
+    remaining = max(0, level_rp)
+    level = 1
+    while True:
+        needed = rp_for_next_level(level)
+        if remaining < needed:
+            return level, remaining, needed
+        remaining -= needed
+        level += 1
+
+
+def calculate_level(level_rp: int) -> int:
+    """Calculate lifetime prestige level from cumulative level_rp."""
+    level, _, _ = calculate_level_progress(level_rp)
+    return level
+
+
+def calculate_day_rp_breakdown(
+    completed_count: int, total_tasks: int, is_free_day: bool = False
+) -> tuple[float, int, int, int]:
+    """Return (completed_pct, earned_rp, missed_penalty, net_rp) for a daily logout."""
+    if total_tasks <= 0:
+        return 0.0, 0, 0, 0
+    completed_pct = round((completed_count / total_tasks) * 100, 1)
+    missed_pct = round(100.0 - completed_pct, 1)
+    earned_rp = int(round(completed_pct * 10))
+    missed_penalty = 0 if is_free_day else int(round(missed_pct * 5))
+    net_rp = earned_rp - missed_penalty
+    return completed_pct, earned_rp, missed_penalty, net_rp
 
 
 def calculate_day_rp(
     completed_count: int, total_tasks: int, is_free_day: bool = False
 ) -> tuple[float, int]:
-    """Return (completion_pct, net_rp) for a daily logout.
-
-    Awards +10 RP per 1% completed, and deducts -5 RP per 1% missed
-    unless is_free_day is True (0 penalty on Free Days).
-    """
-    if total_tasks <= 0:
-        return 0.0, 0
-    completion_pct = round((completed_count / total_tasks) * 100, 1)
-    gained_rp = int(round(completion_pct * 10))
-    if is_free_day:
-        return completion_pct, gained_rp
-    missed_pct = round(100.0 - completion_pct, 1)
-    penalty_rp = int(round(missed_pct * 5))
-    return completion_pct, gained_rp - penalty_rp
+    """Return (completed_pct, net_rp) for a daily logout."""
+    completed_pct, _, _, net_rp = calculate_day_rp_breakdown(
+        completed_count, total_tasks, is_free_day=is_free_day
+    )
+    return completed_pct, net_rp
 
 
 def get_cycle_info(dt: datetime | None = None, tz: ZoneInfo | None = None) -> CycleInfo:
