@@ -119,7 +119,7 @@ def calculate_day_rp(
 ) -> tuple[float, int]:
     """Return (completion_pct, net_rp) for a daily logout.
 
-    Awards +10 RP per 1% completed, and deducts -10 RP per 1% missed
+    Awards +10 RP per 1% completed, and deducts -5 RP per 1% missed
     unless is_free_day is True (0 penalty on Free Days).
     """
     if total_tasks <= 0:
@@ -129,7 +129,7 @@ def calculate_day_rp(
     if is_free_day:
         return completion_pct, gained_rp
     missed_pct = round(100.0 - completion_pct, 1)
-    penalty_rp = int(round(missed_pct * 10))
+    penalty_rp = int(round(missed_pct * 5))
     return completion_pct, gained_rp - penalty_rp
 
 
