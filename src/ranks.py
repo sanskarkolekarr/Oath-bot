@@ -114,13 +114,23 @@ def calculate_level(year_rp: int) -> int:
     return (max(0, year_rp) // 1000) + 1
 
 
-def calculate_day_rp(completed_count: int, total_tasks: int) -> tuple[float, int]:
-    """Return (completion_pct, earned_rp) for a daily logout."""
+def calculate_day_rp(
+    completed_count: int, total_tasks: int, is_free_day: bool = False
+) -> tuple[float, int]:
+    """Return (completion_pct, net_rp) for a daily logout.
+
+    Awards +10 RP per 1% completed, and deducts -10 RP per 1% missed
+    unless is_free_day is True (0 penalty on Free Days).
+    """
     if total_tasks <= 0:
         return 0.0, 0
     completion_pct = round((completed_count / total_tasks) * 100, 1)
-    earned_rp = int(round(completion_pct * 10))
-    return completion_pct, earned_rp
+    gained_rp = int(round(completion_pct * 10))
+    if is_free_day:
+        return completion_pct, gained_rp
+    missed_pct = round(100.0 - completion_pct, 1)
+    penalty_rp = int(round(missed_pct * 10))
+    return completion_pct, gained_rp - penalty_rp
 
 
 def get_cycle_info(dt: datetime | None = None, tz: ZoneInfo | None = None) -> CycleInfo:

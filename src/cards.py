@@ -416,9 +416,10 @@ def render_logout_card(
     pct_color = GREEN if completion_pct >= 80 else (GOLD if completion_pct >= 50 else RED)
     draw.text((72, 174), f"{completion_pct:.1f}%", font=f_big, fill=pct_color)
 
-    rp_text = f"+{earned_rp:,} RP"
+    rp_text = f"+{earned_rp:,} RP" if earned_rp >= 0 else f"{earned_rp:,} RP"
+    rp_color = ACCENT if earned_rp >= 0 else RED
     rp_w = draw.textlength(rp_text, font=f_big)
-    draw.text((width - 72 - rp_w, 174), rp_text, font=f_big, fill=ACCENT)
+    draw.text((width - 72 - rp_w, 174), rp_text, font=f_big, fill=rp_color)
 
     _draw_progress_bar(draw, (72, 234, width - 72, 248), completion_pct / 100.0, pct_color)
 

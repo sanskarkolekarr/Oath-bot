@@ -692,7 +692,9 @@ class AppwriteDB:
         missed_count = max(0, total_tasks - completed_count)
         is_free_day = bool(session.get("is_free_day", False))
 
-        completion_pct, earned_rp = calculate_day_rp(completed_count, total_tasks)
+        completion_pct, earned_rp = calculate_day_rp(
+            completed_count, total_tasks, is_free_day=is_free_day
+        )
         is_clean_sweep = total_tasks > 0 and completed_count == total_tasks
 
         prev_cycle_rp = int(user.get("cycle_rp", 0))
@@ -704,9 +706,9 @@ class AppwriteDB:
         prev_clean_sweeps = int(user.get("clean_sweeps", 0))
         prev_rank_name = user.get("locked_rank") or get_cycle_rank(prev_cycle_rp).name
 
-        new_year_rp = prev_year_rp + earned_rp
+        new_year_rp = max(0, prev_year_rp + earned_rp)
         new_level = calculate_level(new_year_rp)
-        new_cycle_rp = prev_cycle_rp + earned_rp
+        new_cycle_rp = max(0, prev_cycle_rp + earned_rp)
         effective_rank = get_cycle_rank(new_cycle_rp)
         new_locked_rank = None
 
@@ -720,8 +722,8 @@ class AppwriteDB:
             "prev_tasks_missed": prev_tasks_missed,
             "prev_days_logged": prev_days_logged,
             "prev_clean_sweeps": prev_clean_sweeps,
-            "cycle_rp_delta": earned_rp,
-            "full_year_rp_delta": earned_rp,
+            "cycle_rp_delta": new_cycle_rp - prev_cycle_rp,
+            "full_year_rp_delta": new_year_rp - prev_year_rp,
             "level_delta": new_level - prev_level,
             "completed_count": completed_count,
             "missed_count": missed_count,

@@ -325,12 +325,13 @@ class YearArcBot(commands.Bot):
                     )
                     card_file = discord.File(card_buf, filename=f"autoclose_{uid_str}_{yesterday_str}.png")
                     fd_note = " • **Free Day**" if result["is_free_day"] else ""
+                    rp_str = f"+{result['earned_rp']:,} RP" if result['earned_rp'] >= 0 else f"{result['earned_rp']:,} RP"
                     embed = discord.Embed(
                         title=f"Midnight Auto-Close — {shown_name} ({yesterday_str})",
                         description=(
                             f"Completion: **{result['completion_pct']:.1f}%** "
                             f"({result['completed_count']}/{result['total_tasks']}) • "
-                            f"**+{result['earned_rp']:,} RP**{fd_note}"
+                            f"**{rp_str}**{fd_note}"
                         ),
                         color=effective_rank.color_int,
                     )
@@ -1059,9 +1060,10 @@ def register_commands(bot: YearArcBot) -> None:
             value=f"**{result['completion_pct']:.1f}%** ({result['completed_count']}/{result['total_tasks']})",
             inline=True,
         )
+        rp_str = f"+{result['earned_rp']:,} RP" if result['earned_rp'] >= 0 else f"{result['earned_rp']:,} RP"
         summary_embed.add_field(
             name="Earned RP",
-            value=f"**+{result['earned_rp']:,} RP**"
+            value=f"**{rp_str}**"
             + (" (Free Day: 0 penalty)" if result["is_free_day"] else ""),
             inline=True,
         )
@@ -1094,7 +1096,7 @@ def register_commands(bot: YearArcBot) -> None:
 
         await interaction.followup.send(
             f"Logged out for **{session_date}**! **{result['completion_pct']:.1f}%** • "
-            f"**+{result['earned_rp']:,} RP** • Rank: **{effective_rank.name}**.",
+            f"**{rp_str}** • Rank: **{effective_rank.name}**.",
             ephemeral=True,
         )
 
