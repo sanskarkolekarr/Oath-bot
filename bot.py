@@ -479,10 +479,10 @@ def register_commands(bot: YearArcBot) -> None:
             inline=False,
         )
         embed.add_field(
-            name="2. The Daily Loop (`/done` → `/logout`)",
+            name="2. The Daily Loop (`/checkin` → `/done` → `/logout`)",
             value=(
-                "• `/checkin` *(optional)* — Preview today's checklist (`Asia/Kolkata`).\n"
-                "• `/done <task> <proof>` — Auto-opens today's session if needed. Requires a valid **image attachment** (`image/*`). "
+                "• `/checkin` *(required)* — Opens today's session (`Asia/Kolkata`) and shows your checklist.\n"
+                "• `/done <task> <proof>` — Requires an open `/checkin` session and a valid **image attachment** (`image/*`). "
                 "**No valid image = no tick.**\n"
                 "• `/logout` — Closes today's session, marks any remaining tasks `❌`, and posts "
                 "your whole-day summary + PNG card. Need to add more today? Run `/unlogout` before `00:00` IST.\n"
@@ -902,19 +902,11 @@ def register_commands(bot: YearArcBot) -> None:
             session_date = now.strftime("%Y-%m-%d")
             session = await bot.db.get_session(interaction.user.id, session_date)
             if session is None:
-                tasks_list = await bot.db.get_user_tasks(interaction.user.id)
-                if len(tasks_list) < MIN_DAILY_TASKS:
-                    await interaction.followup.send(
-                        f"You need at least **{MIN_DAILY_TASKS}** daily non-negotiables before logging tasks "
-                        f"(you currently have **{len(tasks_list)}**). Use `/edit-task` first.",
-                        ephemeral=True,
-                    )
-                    return
-                session, _ = await bot.db.create_or_get_session(
-                    interaction.user.id, session_date, tasks_list, now
+                await interaction.followup.send(
+                    "You have not checked in today. Run `/checkin` first.",
+                    ephemeral=True,
                 )
-                bot._tasks_cache[interaction.user.id] = (py_time.monotonic(), tasks_list)
-                bot._session_cache[(interaction.user.id, session_date)] = (py_time.monotonic(), session)
+                return
             if session.get("status") == "closed":
                 await interaction.followup.send(
                     f"Today's session (**{session_date}**) is already closed. Run `/unlogout` if you need to reopen today.",

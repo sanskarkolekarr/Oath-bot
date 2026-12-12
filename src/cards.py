@@ -510,14 +510,15 @@ def render_profile_card(
     lv_w = int(draw.textlength(lv_text, font=f_pill)) + 28
     _draw_pill(draw, width - 108 - lv_w, 51, lv_text, "#1F2A44", font=f_pill, outline=ACCENT)
     p_cursor = width - 108 - lv_w - 10
-    if is_free_day:
-        fd_text = "FREE DAY ACTIVE"
-        fw = int(draw.textlength(fd_text, font=f_pill)) + 28
-        _draw_pill(draw, p_cursor - fw, 51, fd_text, "#20334A", text_color=ACCENT, font=f_pill, outline=ACCENT)
-    elif free_days_balance is not None:
-        fd_text = f"FREE DAYS: {free_days_balance}"
+    if free_days_balance is not None:
+        fd_text = f"FREE DAYS LEFT: {free_days_balance}"
         fw = int(draw.textlength(fd_text, font=f_pill)) + 28
         _draw_pill(draw, p_cursor - fw, 51, fd_text, "#1A1E29", text_color=TEXT_MUTED, font=f_pill, outline=BORDER_COLOR)
+        p_cursor -= fw + 10
+    if is_free_day:
+        fda_text = "FREE DAY ACTIVE"
+        fw2 = int(draw.textlength(fda_text, font=f_pill)) + 28
+        _draw_pill(draw, p_cursor - fw2, 51, fda_text, "#20334A", text_color=ACCENT, font=f_pill, outline=ACCENT)
 
     y_cursor = 130
 
