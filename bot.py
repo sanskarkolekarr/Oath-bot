@@ -66,21 +66,29 @@ class YearArcBot(commands.Bot):
     async def get_cached_tasks(self, user_id: int) -> list[dict[str, Any]]:
         now_ts = py_time.monotonic()
         cached = self._tasks_cache.get(user_id)
-        if cached and (now_ts - cached[0]) < 30.0:
+        if cached and (now_ts - cached[0]) < 60.0:
             return cached[1]
-        tasks_list = await asyncio.wait_for(self.db.get_user_tasks(user_id), timeout=2.2)
-        self._tasks_cache[user_id] = (now_ts, tasks_list)
-        return tasks_list
+        try:
+            tasks_list = await asyncio.wait_for(self.db.get_user_tasks(user_id), timeout=1.4)
+            self._tasks_cache[user_id] = (now_ts, tasks_list)
+            return tasks_list
+        except asyncio.TimeoutError:
+            logger.warning("Timed out fetching tasks for user %s", user_id)
+            return cached[1] if cached else []
 
     async def get_cached_session(self, user_id: int, session_date: str) -> dict[str, Any] | None:
         now_ts = py_time.monotonic()
         key = (user_id, session_date)
         cached = self._session_cache.get(key)
-        if cached and (now_ts - cached[0]) < 30.0:
+        if cached and (now_ts - cached[0]) < 60.0:
             return cached[1]
-        session = await asyncio.wait_for(self.db.get_session(user_id, session_date), timeout=2.2)
-        self._session_cache[key] = (now_ts, session)
-        return session
+        try:
+            session = await asyncio.wait_for(self.db.get_session(user_id, session_date), timeout=1.4)
+            self._session_cache[key] = (now_ts, session)
+            return session
+        except asyncio.TimeoutError:
+            logger.warning("Timed out fetching session for user %s (%s)", user_id, session_date)
+            return cached[1] if cached else None
 
     def now(self) -> datetime:
         return datetime.now(self.config.timezone)
@@ -713,36 +721,32 @@ def register_commands(bot: YearArcBot) -> None:
         try:
             session_date = bot.now().strftime("%Y-%m-%d")
             session = await bot.get_cached_session(interaction.user.id, session_date)
-            q = current.lower().strip()
+            if not session or session.get("status") != "open":
+                return []
 
-            if session and session.get("status") == "open":
-                completed = set(session["completed_ids_list"])
-                titles = session["task_titles_map"]
-                pending_choices: list[app_commands.Choice[str]] = []
-                done_choices: list[app_commands.Choice[str]] = []
-                for tid in session["task_ids_list"]:
-                    title = titles.get(tid, tid)
-                    if q and q not in title.lower() and q not in tid.lower():
-                        continue
-                    if tid in completed:
-                        done_choices.append(
-                            app_commands.Choice(name=f"✅ {title}"[:100], value=tid)
-                        )
-                    else:
-                        pending_choices.append(
-                            app_commands.Choice(name=f"⬜ {title}"[:100], value=tid)
-                        )
-                return (pending_choices + done_choices)[:25]
+            task_ids = session.get("task_ids_list") or []
+            if not task_ids:
+                return []
 
-            tasks_list = await bot.get_cached_tasks(interaction.user.id)
-            choices: list[app_commands.Choice[str]] = []
-            for t in tasks_list:
-                title = t["title"]
-                if not q or q in title.lower() or q in t["$id"].lower():
-                    choices.append(app_commands.Choice(name=title[:100], value=t["$id"]))
-                if len(choices) >= 25:
-                    break
-            return choices
+            q = (current or "").lower().strip()
+            completed = set(session.get("completed_ids_list") or [])
+            titles = session.get("task_titles_map") or {}
+            pending_choices: list[app_commands.Choice[str]] = []
+            done_choices: list[app_commands.Choice[str]] = []
+
+            for tid in task_ids:
+                title = str(titles.get(tid, tid)).strip() or str(tid)
+                if q and q not in title.lower() and q not in str(tid).lower():
+                    continue
+                if tid in completed:
+                    done_choices.append(
+                        app_commands.Choice(name=f"✅ {title}"[:100], value=str(tid))
+                    )
+                else:
+                    pending_choices.append(
+                        app_commands.Choice(name=f"⬜ {title}"[:100], value=str(tid))
+                    )
+            return (pending_choices + done_choices)[:25]
         except Exception:
             logger.exception("Error in open_session_task_autocomplete")
             return []
