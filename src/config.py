@@ -11,6 +11,8 @@ from dotenv import load_dotenv
 load_dotenv()
 
 MIN_DAILY_TASKS = 5
+MONTHLY_FREE_DAYS = 2
+ADMIN_USER_ID = 1442460865285853315
 
 USERS_TABLE = "users"
 TASKS_TABLE = "tasks"

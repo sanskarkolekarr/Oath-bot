@@ -21,7 +21,7 @@ from src.cards import (
     render_profile_card,
     warm_card_assets,
 )
-from src.config import MIN_DAILY_TASKS, Config
+from src.config import ADMIN_USER_ID, MIN_DAILY_TASKS, Config
 from src.db_appwrite import AppwriteDB
 from src.ranks import (
     CycleInfo,
@@ -321,14 +321,16 @@ class YearArcBot(commands.Bot):
                         year_rp=int(updated_user["year_rp"]),
                         cycle_info=cycle_info,
                         is_clean_sweep=result["is_clean_sweep"],
+                        is_free_day=result["is_free_day"],
                     )
                     card_file = discord.File(card_buf, filename=f"autoclose_{uid_str}_{yesterday_str}.png")
+                    fd_note = " • **Free Day**" if result["is_free_day"] else ""
                     embed = discord.Embed(
                         title=f"Midnight Auto-Close — {shown_name} ({yesterday_str})",
                         description=(
                             f"Completion: **{result['completion_pct']:.1f}%** "
                             f"({result['completed_count']}/{result['total_tasks']}) • "
-                            f"**+{result['earned_rp']:,} RP**"
+                            f"**+{result['earned_rp']:,} RP**{fd_note}"
                         ),
                         color=effective_rank.color_int,
                     )
@@ -339,7 +341,7 @@ class YearArcBot(commands.Bot):
 
         return {"date": yesterday_str, "closed_count": closed_count}
 
-    @tasks.loop(time=time(hour=0, minute=2, tzinfo=ZoneInfo("Asia/Kolkata")))
+    @tasks.loop(time=time(hour=0, minute=0, tzinfo=ZoneInfo("Asia/Kolkata")))
     async def midnight_auto_close(self) -> None:
         try:
             result = await self.run_midnight_auto_close()
@@ -406,6 +408,17 @@ async def _require_registered(
     return user
 
 
+async def _require_admin(interaction: discord.Interaction) -> bool:
+    """Strictly restrict admin commands to ADMIN_USER_ID."""
+    if int(interaction.user.id) != ADMIN_USER_ID:
+        if interaction.response.is_done():
+            await interaction.followup.send("Unauthorized.", ephemeral=True)
+        else:
+            await interaction.response.send_message("Unauthorized.", ephemeral=True)
+        return False
+    return True
+
+
 def _parse_task_input(raw: str) -> list[str]:
     """Split newline or comma-separated tasks into clean non-empty titles."""
     parts = re.split(r"[\n,]+", raw)
@@ -466,13 +479,14 @@ def register_commands(bot: YearArcBot) -> None:
             inline=False,
         )
         embed.add_field(
-            name="2. The Daily Loop (`/checkin` → `/done` → `/logout`)",
+            name="2. The Daily Loop (`/done` → `/logout`)",
             value=(
-                "• `/checkin` — Opens today's session (`Asia/Kolkata`) and shows your checklist.\n"
-                "• `/done <task> <proof>` — Requires a valid **image attachment** (`image/*`). "
+                "• `/checkin` *(optional)* — Preview today's checklist (`Asia/Kolkata`).\n"
+                "• `/done <task> <proof>` — Auto-opens today's session if needed. Requires a valid **image attachment** (`image/*`). "
                 "**No valid image = no tick.**\n"
                 "• `/logout` — Closes today's session, marks any remaining tasks `❌`, and posts "
-                "your whole-day summary + PNG card."
+                "your whole-day summary + PNG card. Need to add more today? Run `/unlogout` before `00:00` IST.\n"
+                "• `/free-day` & `/free-days` — 2 rollover Free Days/month (earn `+10 RP` per `1%` done with `0` penalty)."
             ),
             inline=False,
         )
@@ -870,14 +884,22 @@ def register_commands(bot: YearArcBot) -> None:
             session_date = now.strftime("%Y-%m-%d")
             session = await bot.db.get_session(interaction.user.id, session_date)
             if session is None:
-                await interaction.followup.send(
-                    "You have not checked in today. Run `/checkin` first.",
-                    ephemeral=True,
+                tasks_list = await bot.db.get_user_tasks(interaction.user.id)
+                if len(tasks_list) < MIN_DAILY_TASKS:
+                    await interaction.followup.send(
+                        f"You need at least **{MIN_DAILY_TASKS}** daily non-negotiables before logging tasks "
+                        f"(you currently have **{len(tasks_list)}**). Use `/edit-task` first.",
+                        ephemeral=True,
+                    )
+                    return
+                session, _ = await bot.db.create_or_get_session(
+                    interaction.user.id, session_date, tasks_list, now
                 )
-                return
+                bot._tasks_cache[interaction.user.id] = (py_time.monotonic(), tasks_list)
+                bot._session_cache[(interaction.user.id, session_date)] = (py_time.monotonic(), session)
             if session.get("status") == "closed":
                 await interaction.followup.send(
-                    f"Today's session (**{session_date}**) is already closed.",
+                    f"Today's session (**{session_date}**) is already closed. Run `/unlogout` if you need to reopen today.",
                     ephemeral=True,
                 )
                 return
@@ -961,17 +983,18 @@ def register_commands(bot: YearArcBot) -> None:
                 return
 
             now = bot.now()
+            user = await bot.db.ensure_monthly_free_days(user, now)
             session_date = now.strftime("%Y-%m-%d")
             session = await bot.db.get_session(interaction.user.id, session_date)
             if session is None:
                 await interaction.followup.send(
-                    "You haven't checked in today. Run `/checkin` first.",
+                    "You haven't logged any tasks today. Run `/done` or `/checkin` first.",
                     ephemeral=True,
                 )
                 return
             if session.get("status") == "closed":
                 await interaction.followup.send(
-                    f"Today's session (**{session_date}**) is already closed.",
+                    f"Today's session (**{session_date}**) is already closed. Run `/unlogout` to reopen today.",
                     ephemeral=True,
                 )
                 return
@@ -1010,12 +1033,14 @@ def register_commands(bot: YearArcBot) -> None:
                 year_rp=int(updated_user["year_rp"]),
                 cycle_info=cycle_info,
                 is_clean_sweep=result["is_clean_sweep"],
+                is_free_day=result["is_free_day"],
                 avatar_bytes=avatar_bytes,
             )
             card_file = discord.File(card_buf, filename=f"logout_{interaction.user.id}_{session_date}.png")
 
+        title_suffix = " • Free Day" if result["is_free_day"] else ""
         summary_embed = discord.Embed(
-            title=f"Daily Logout — {interaction.user.display_name} ({session_date})",
+            title=f"Daily Logout — {interaction.user.display_name} ({session_date}{title_suffix})",
             description="\n".join(checklist_lines),
             color=effective_rank.color_int,
         )
@@ -1026,7 +1051,8 @@ def register_commands(bot: YearArcBot) -> None:
         )
         summary_embed.add_field(
             name="Earned RP",
-            value=f"**+{result['earned_rp']:,} RP**",
+            value=f"**+{result['earned_rp']:,} RP**"
+            + (" (Free Day: 0 penalty)" if result["is_free_day"] else ""),
             inline=True,
         )
         summary_embed.add_field(
@@ -1199,6 +1225,11 @@ def register_commands(bot: YearArcBot) -> None:
             return
 
         shown_name = user.get("display_name") or target.display_name
+        now = bot.now()
+        user = await bot.db.ensure_monthly_free_days(user, now)
+        today_session = await bot.db.get_session(target.id, now.strftime("%Y-%m-%d"))
+        is_free_day_today = bool(today_session and today_session.get("is_free_day", False))
+        free_days_bal = int(user.get("free_days_balance") or 0)
 
         cycle_rp = int(user.get("cycle_rp", 0))
         year_rp = int(user.get("year_rp", 0))
@@ -1233,6 +1264,8 @@ def register_commands(bot: YearArcBot) -> None:
             is_locked=is_locked,
             oath=user.get("oath"),
             avatar_bytes=avatar_bytes,
+            is_free_day=is_free_day_today,
+            free_days_balance=free_days_bal,
         )
         file = discord.File(card_buf, filename=f"profile_{target.id}.png")
         await interaction.followup.send(file=file)
@@ -1288,6 +1321,326 @@ def register_commands(bot: YearArcBot) -> None:
             embed.add_field(name="Archived Standings", value="\n".join(lines), inline=False)
 
         await interaction.followup.send(embed=embed)
+
+    # ------------------------------------------------------------------
+    # Free Days (/free-day, /free-days) & Session Recovery (/unlogout)
+    # ------------------------------------------------------------------
+    @bot.tree.command(name="free-day", description="Activate a Free Day credit for today's IST date.")
+    async def free_day_cmd(interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True)
+        async with bot.get_user_lock(interaction.user.id):
+            user = await _require_registered(bot, interaction)
+            if user is None:
+                return
+
+            now = bot.now()
+            session_date = now.strftime("%Y-%m-%d")
+            tasks_list = await bot.db.get_user_tasks(interaction.user.id)
+            if len(tasks_list) < MIN_DAILY_TASKS:
+                await interaction.followup.send(
+                    f"You need at least **{MIN_DAILY_TASKS}** daily non-negotiables first. Use `/edit-task`.",
+                    ephemeral=True,
+                )
+                return
+
+            try:
+                res = await bot.db.activate_free_day(user, session_date, tasks_list, now)
+            except ValueError as exc:
+                await interaction.followup.send(str(exc), ephemeral=True)
+                return
+
+            bot._tasks_cache[interaction.user.id] = (py_time.monotonic(), tasks_list)
+            bot._session_cache[(interaction.user.id, session_date)] = (py_time.monotonic(), res["session"])
+            remaining = int(res["user"].get("free_days_balance") or 0)
+            await interaction.followup.send(
+                f"🛡️ **Free Day activated** for **{session_date}** (IST)!\n"
+                "Completed tasks backed by valid proof will still earn **`+10 RP` per `1%`**, "
+                "and uncompleted tasks incur **`0` penalty**.\n"
+                f"Remaining Free Day balance: **{remaining}**.",
+                ephemeral=True,
+            )
+
+    @bot.tree.command(name="free-days", description="Check your Free Day credit balance and monthly/cycle usage.")
+    async def free_days_cmd(interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True)
+        user = await _require_registered(bot, interaction)
+        if user is None:
+            return
+
+        now = bot.now()
+        user = await bot.db.ensure_monthly_free_days(user, now)
+        session_date = now.strftime("%Y-%m-%d")
+        today_session = await bot.db.get_session(interaction.user.id, session_date)
+        is_active_today = bool(today_session and today_session.get("is_free_day", False))
+
+        balance = int(user.get("free_days_balance") or 0)
+        used_month = int(user.get("free_days_used_month") or 0)
+        used_cycle = int(user.get("free_days_used_cycle") or 0)
+        rolled_over = int(user.get("free_days_rolled_over") or 0)
+        cycle_info = get_cycle_info(now, bot.config.timezone)
+
+        embed = discord.Embed(
+            title="Free Day Credits",
+            description=(
+                f"**Available Balance:** **{balance}** credit(s)\n"
+                f"**Active Today ({session_date}):** {'✅ Yes' if is_active_today else 'No'}\n\n"
+                f"• **Used This Month ({now.strftime('%Y-%m')}):** {used_month}\n"
+                f"• **Used This Cycle ({cycle_info.cycle_key}):** {used_cycle}\n"
+                f"• **Total Rolled Over:** {rolled_over}\n\n"
+                "*You earn 2 Free Day credits per month, and unused credits roll over indefinitely.*"
+            ),
+            color=0x7AA2F7,
+        )
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+    @bot.tree.command(name="unlogout", description="Reopen today's closed session (IST) and roll back its RP/stats.")
+    async def unlogout_cmd(interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True)
+        async with bot.get_user_lock(interaction.user.id):
+            user = await _require_registered(bot, interaction)
+            if user is None:
+                return
+
+            now = bot.now()
+            session_date = now.strftime("%Y-%m-%d")
+            session = await bot.db.get_session(interaction.user.id, session_date)
+            if session is None or session.get("status") != "closed":
+                await interaction.followup.send(
+                    f"You don't have a closed session for today (**{session_date}** IST). "
+                    "Only today's closed session can be reopened before `00:00` IST.",
+                    ephemeral=True,
+                )
+                return
+
+            try:
+                res = await bot.db.reopen_session_and_rollback(user, session)
+            except ValueError as exc:
+                await interaction.followup.send(str(exc), ephemeral=True)
+                return
+
+            bot.invalidate_user_cache(interaction.user.id)
+            bot._session_cache[(interaction.user.id, session_date)] = (py_time.monotonic(), res["session"])
+            updated_user = res["user"]
+            new_rank = get_cycle_rank(int(updated_user.get("cycle_rp", 0)))
+
+            await interaction.followup.send(
+                f"↩️ Reopened today's session (**{session_date}** IST) and rolled back "
+                f"**-{res['cycle_rp_delta']:,} Cycle RP** / **-{res['full_year_rp_delta']:,} Year RP**.\n"
+                f"Current Standing: **{new_rank.name}** ({int(updated_user.get('cycle_rp', 0)):,} Cycle RP) • "
+                f"Lv. **{updated_user.get('level', 1)}**.\n"
+                "You can now log more tasks with `/done` and run `/logout` again.",
+                ephemeral=True,
+            )
+
+    # ------------------------------------------------------------------
+    # Owner-Only Admin Commands (ADMIN_USER_ID = 1442460865285853315)
+    # ------------------------------------------------------------------
+    @bot.tree.command(name="admin-users", description="[Admin] List all registered Oath Members and standings.")
+    async def admin_users_cmd(interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True)
+        if not await _require_admin(interaction):
+            return
+
+        users = [u for u in await bot.db.list_all_users() if u.get("is_registered", False)]
+        users.sort(key=lambda u: int(u.get("cycle_rp", 0)), reverse=True)
+
+        if not users:
+            await interaction.followup.send("No registered `@Oath Member` users found.", ephemeral=True)
+            return
+
+        lines: list[str] = []
+        for idx, u in enumerate(users[:25], start=1):
+            c_rp = int(u.get("cycle_rp", 0))
+            y_rp = int(u.get("year_rp", 0))
+            lvl = int(u.get("level", 1))
+            fd = int(u.get("free_days_balance") or 0)
+            c_rank = get_cycle_rank(c_rp)
+            alias = u.get("display_name") or u.get("username") or u["user_id"]
+            lines.append(
+                f"{idx}. <@{u['user_id']}> (**{alias}**) — **{c_rank.name}** | "
+                f"`{c_rp:,}` Cycle | `{y_rp:,}` Year | Lv.`{lvl}` | FD:`{fd}`"
+            )
+
+        embed = discord.Embed(
+            title=f"Registered Oath Members ({len(users)})",
+            description="\n".join(lines)[:4000],
+            color=0x58A6FF,
+        )
+        if len(users) > 25:
+            embed.set_footer(text=f"Showing top 25 of {len(users)} registered members.")
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+    @bot.tree.command(name="admin-inspect", description="[Admin] Inspect a member's oath, tasks, today's session, and Free Days.")
+    @app_commands.describe(user="Member to inspect")
+    async def admin_inspect_cmd(interaction: discord.Interaction, user: discord.Member) -> None:
+        await interaction.response.defer(ephemeral=True)
+        if not await _require_admin(interaction):
+            return
+
+        u = await bot.db.get_user(user.id)
+        if u is None or not u.get("is_registered", False):
+            await interaction.followup.send(
+                f"{user.mention} is not registered yet.", ephemeral=True
+            )
+            return
+
+        now = bot.now()
+        u = await bot.db.ensure_monthly_free_days(u, now)
+        session_date = now.strftime("%Y-%m-%d")
+        session = await bot.db.get_session(user.id, session_date)
+        tasks_list = await bot.db.get_user_tasks(user.id)
+
+        alias = u.get("display_name") or user.display_name
+        oath_text = u.get("oath") or "*(none)*"
+        c_rp = int(u.get("cycle_rp", 0))
+        y_rp = int(u.get("year_rp", 0))
+        c_rank = get_cycle_rank(c_rp)
+        fd_bal = int(u.get("free_days_balance") or 0)
+
+        if session is None:
+            sess_state = "not_started"
+            completed_lines = ["*(none)*"]
+            pending_lines = [f"• {t['title']}" for t in tasks_list] or ["*(none)*"]
+        else:
+            sess_state = f"{session.get('status', 'open')}" + (" (free-day)" if session.get("is_free_day") else "")
+            done_set = set(session["completed_ids_list"])
+            titles = session["task_titles_map"]
+            completed_lines = [
+                f"✅ {titles.get(tid, tid)}" for tid in session["task_ids_list"] if tid in done_set
+            ] or ["*(none)*"]
+            pending_lines = [
+                f"⬜ {titles.get(tid, tid)}" for tid in session["task_ids_list"] if tid not in done_set
+            ] or ["*(none)*"]
+
+        embed = discord.Embed(
+            title=f"Admin Inspect — {alias}",
+            description=f"**Member:** {user.mention}\n**Oath:** > *{oath_text}*",
+            color=c_rank.color_int,
+        )
+        embed.add_field(
+            name="Standing & Free Days",
+            value=(
+                f"**Rank:** {c_rank.name} (`{c_rp:,}` Cycle RP)\n"
+                f"**Year RP:** `{y_rp:,}` (Lv. {u.get('level', 1)})\n"
+                f"**Free Days Balance:** `{fd_bal}`"
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name=f"Active Non-Negotiables ({len(tasks_list)})",
+            value="\n".join(f"{i}. {t['title']}" for i, t in enumerate(tasks_list, 1))[:1024] or "*(none)*",
+            inline=False,
+        )
+        embed.add_field(
+            name=f"Today ({session_date}) — State: `{sess_state}`",
+            value=(
+                "**Completed:**\n" + "\n".join(completed_lines)[:450] + "\n\n"
+                "**Pending:**\n" + "\n".join(pending_lines)[:450]
+            ),
+            inline=False,
+        )
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+    @bot.tree.command(name="admin-tasks", description="[Admin] View a member's non-negotiables, creation dates, and completion counts.")
+    @app_commands.describe(user="Member whose tasks to inspect")
+    async def admin_tasks_cmd(interaction: discord.Interaction, user: discord.Member) -> None:
+        await interaction.response.defer(ephemeral=True)
+        if not await _require_admin(interaction):
+            return
+
+        u = await bot.db.get_user(user.id)
+        if u is None or not u.get("is_registered", False):
+            await interaction.followup.send(
+                f"{user.mention} is not registered yet.", ephemeral=True
+            )
+            return
+
+        tasks_list = await bot.db.get_user_tasks(user.id)
+        done = int(u.get("tasks_done", 0))
+        missed = int(u.get("tasks_missed", 0))
+        days = int(u.get("days_logged", 0))
+        sweeps = int(u.get("clean_sweeps", 0))
+
+        lines = []
+        for idx, t in enumerate(tasks_list, start=1):
+            created = str(t.get("created_at") or t.get("$createdAt") or "")[:10]
+            lines.append(f"{idx}. **{t['title']}** *(added {created or 'unknown'})*")
+
+        embed = discord.Embed(
+            title=f"Admin Tasks — {u.get('display_name') or user.display_name}",
+            description="\n".join(lines)[:3800] if lines else "No active tasks.",
+            color=0x58A6FF,
+        )
+        embed.add_field(
+            name="Lifetime Completion Counts",
+            value=(
+                f"**Done:** {done:,} • **Missed:** {missed:,} • "
+                f"**Days Logged:** {days:,} • **Clean Sweeps:** {sweeps:,}"
+            ),
+            inline=False,
+        )
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+    @bot.tree.command(name="admin-adjust", description="[Admin] Apply manual delta adjustments to a member's RP or Free Days.")
+    @app_commands.describe(
+        user="Member to adjust",
+        cycle_rp="Cycle RP delta (e.g. 500 or -500)",
+        full_year_rp="Full-Year RP delta (e.g. 500 or -500)",
+        free_days="Free Day credits delta (e.g. 1 or -1)",
+    )
+    async def admin_adjust_cmd(
+        interaction: discord.Interaction,
+        user: discord.Member,
+        cycle_rp: int = 0,
+        full_year_rp: int = 0,
+        free_days: int = 0,
+    ) -> None:
+        await interaction.response.defer(ephemeral=True)
+        if not await _require_admin(interaction):
+            return
+
+        if cycle_rp == 0 and full_year_rp == 0 and free_days == 0:
+            await interaction.followup.send(
+                "Provide at least one non-zero delta (`cycle_rp`, `full_year_rp`, or `free_days`).",
+                ephemeral=True,
+            )
+            return
+
+        before = await bot.db.get_user(user.id)
+        if before is None or not before.get("is_registered", False):
+            await interaction.followup.send(
+                f"{user.mention} is not registered yet.", ephemeral=True
+            )
+            return
+
+        after = await bot.db.admin_adjust_user(
+            user.id,
+            cycle_rp_delta=cycle_rp,
+            year_rp_delta=full_year_rp,
+            free_days_delta=free_days,
+        )
+        if after is None:
+            await interaction.followup.send("User not found.", ephemeral=True)
+            return
+
+        bot.invalidate_user_cache(user.id)
+        logger.info(
+            "Admin %s adjusted %s (%s): cycle_rp=%+d, year_rp=%+d, free_days=%+d",
+            interaction.user.id,
+            user.id,
+            user.name,
+            cycle_rp,
+            full_year_rp,
+            free_days,
+        )
+
+        await interaction.followup.send(
+            f"Adjusted {user.mention}:\n"
+            f"• **Cycle RP:** `{int(before.get('cycle_rp', 0)):,}` → **`{int(after.get('cycle_rp', 0)):,}`** (`{cycle_rp:+,}`)\n"
+            f"• **Year RP:** `{int(before.get('year_rp', 0)):,}` → **`{int(after.get('year_rp', 0)):,}`** (`{full_year_rp:+,}`) • Lv. **{after.get('level', 1)}**\n"
+            f"• **Free Days:** `{int(before.get('free_days_balance') or 0)}` → **`{int(after.get('free_days_balance') or 0)}`** (`{free_days:+d}`)",
+            ephemeral=True,
+        )
 
 
 def main() -> None:

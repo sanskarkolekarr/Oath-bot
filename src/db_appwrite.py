@@ -20,6 +20,7 @@ from appwrite.services.tables_db import TablesDB
 from src.config import (
     CYCLE_HISTORY_TABLE,
     META_TABLE,
+    MONTHLY_FREE_DAYS,
     SESSIONS_TABLE,
     TASKS_TABLE,
     USERS_TABLE,
@@ -67,6 +68,18 @@ def _json_loads_dict(raw: Any) -> dict[str, str]:
     try:
         parsed = json.loads(raw)
         return {str(k): str(v) for k, v in parsed.items()} if isinstance(parsed, dict) else {}
+    except json.JSONDecodeError:
+        return {}
+
+
+def _json_loads_dict_any(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return dict(raw)
+    if not raw or not isinstance(raw, str):
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return dict(parsed) if isinstance(parsed, dict) else {}
     except json.JSONDecodeError:
         return {}
 
@@ -171,6 +184,7 @@ class AppwriteDB:
                     data=updates,
                 )
                 return _row_to_dict(row)
+
             return existing
 
         payload = {
@@ -188,6 +202,12 @@ class AppwriteDB:
             "is_registered": False,
             "oath": None,
             "registered_at": None,
+            "free_days_balance": 0,
+            "free_days_used_month": 0,
+            "free_days_used_cycle": 0,
+            "free_days_rolled_over": 0,
+            "free_days_cycle_key": None,
+            "last_free_day_grant_month": None,
         }
         row = await asyncio.to_thread(
             self.tables.create_row,
@@ -207,10 +227,16 @@ class AppwriteDB:
         task_titles: list[str],
         now: datetime,
     ) -> dict[str, Any]:
-        """Mark user as registered, save oath/display_name, and create initial tasks."""
+        """Mark user as registered, save oath/display_name, grant starting Free Days, and create initial tasks."""
         user = await self.get_or_create_user(
             user_id, username=username, display_name=display_name
         )
+        info = get_cycle_info(now)
+        current_month = now.strftime("%Y-%m")
+        starting_balance = int(user.get("free_days_balance") or 0)
+        if not user.get("last_free_day_grant_month"):
+            starting_balance += MONTHLY_FREE_DAYS
+
         updated_row = await asyncio.to_thread(
             self.tables.update_row,
             database_id=self.db_id,
@@ -222,6 +248,12 @@ class AppwriteDB:
                 "oath": oath,
                 "is_registered": True,
                 "registered_at": now.isoformat(),
+                "free_days_balance": starting_balance,
+                "free_days_used_month": int(user.get("free_days_used_month") or 0),
+                "free_days_used_cycle": int(user.get("free_days_used_cycle") or 0),
+                "free_days_rolled_over": int(user.get("free_days_rolled_over") or 0),
+                "free_days_cycle_key": info.cycle_key,
+                "last_free_day_grant_month": current_month,
             },
         )
         existing_tasks = await self.get_user_tasks(user_id)
@@ -246,6 +278,98 @@ class AppwriteDB:
             table_id=await self._resolve_table_id(USERS_TABLE),
             row_id=user["$id"],
             data={"oath": new_oath.strip()[:256]},
+        )
+        return _row_to_dict(row)
+
+    async def ensure_monthly_free_days(
+        self, user: dict[str, Any], now: datetime
+    ) -> dict[str, Any]:
+        """Grant 2 Free Day credits per new calendar month, rolling over unused credits."""
+        if not user.get("is_registered", False):
+            return user
+
+        info = get_cycle_info(now)
+        current_month = now.strftime("%Y-%m")
+        last_month = user.get("last_free_day_grant_month")
+        balance = int(user.get("free_days_balance") or 0)
+        used_month = int(user.get("free_days_used_month") or 0)
+        used_cycle = int(user.get("free_days_used_cycle") or 0)
+        rolled_over = int(user.get("free_days_rolled_over") or 0)
+        cycle_key = user.get("free_days_cycle_key")
+
+        updates: dict[str, Any] = {}
+        if not last_month:
+            # First grant for legacy registered user
+            updates = {
+                "free_days_balance": balance + MONTHLY_FREE_DAYS,
+                "free_days_used_month": 0,
+                "free_days_used_cycle": used_cycle if cycle_key == info.cycle_key else 0,
+                "free_days_rolled_over": rolled_over,
+                "free_days_cycle_key": info.cycle_key,
+                "last_free_day_grant_month": current_month,
+            }
+        elif last_month != current_month:
+            try:
+                ly, lm = map(int, str(last_month).split("-"))
+                months_elapsed = max(1, (now.year - ly) * 12 + (now.month - lm))
+            except ValueError:
+                months_elapsed = 1
+
+            updates = {
+                "free_days_rolled_over": rolled_over + balance,
+                "free_days_balance": balance + (MONTHLY_FREE_DAYS * months_elapsed),
+                "free_days_used_month": 0,
+                "free_days_cycle_key": info.cycle_key,
+                "last_free_day_grant_month": current_month,
+            }
+            if cycle_key != info.cycle_key:
+                updates["free_days_used_cycle"] = 0
+        elif cycle_key != info.cycle_key:
+            updates = {
+                "free_days_used_cycle": 0,
+                "free_days_cycle_key": info.cycle_key,
+            }
+
+        if not updates:
+            return user
+
+        row = await asyncio.to_thread(
+            self.tables.update_row,
+            database_id=self.db_id,
+            table_id=await self._resolve_table_id(USERS_TABLE),
+            row_id=user["$id"],
+            data=updates,
+        )
+        return _row_to_dict(row)
+
+    async def admin_adjust_user(
+        self,
+        user_id: int | str,
+        cycle_rp_delta: int = 0,
+        year_rp_delta: int = 0,
+        free_days_delta: int = 0,
+    ) -> dict[str, Any] | None:
+        """Apply manual admin delta adjustments to cycle_rp, year_rp, and/or free_days_balance."""
+        user = await self.get_user(user_id)
+        if user is None:
+            return None
+
+        new_cycle_rp = max(0, int(user.get("cycle_rp") or 0) + cycle_rp_delta)
+        new_year_rp = max(0, int(user.get("year_rp") or 0) + year_rp_delta)
+        new_level = calculate_level(new_year_rp)
+        new_free_days = max(0, int(user.get("free_days_balance") or 0) + free_days_delta)
+
+        row = await asyncio.to_thread(
+            self.tables.update_row,
+            database_id=self.db_id,
+            table_id=await self._resolve_table_id(USERS_TABLE),
+            row_id=user["$id"],
+            data={
+                "cycle_rp": new_cycle_rp,
+                "year_rp": new_year_rp,
+                "level": new_level,
+                "free_days_balance": new_free_days,
+            },
         )
         return _row_to_dict(row)
 
@@ -364,6 +488,8 @@ class AppwriteDB:
         raw["task_titles_map"] = _json_loads_dict(raw.get("task_titles"))
         raw["completed_ids_list"] = _json_loads_list(raw.get("completed_ids"))
         raw["proof_urls_map"] = _json_loads_dict(raw.get("proof_urls"))
+        raw["is_free_day"] = bool(raw.get("is_free_day", False))
+        raw["last_logout_snapshot_map"] = _json_loads_dict_any(raw.get("last_logout_snapshot"))
         return raw
 
     async def create_or_get_session(
@@ -397,9 +523,55 @@ class AppwriteDB:
                 "logged_out_at": None,
                 "completion_pct": 0.0,
                 "earned_rp": 0,
+                "is_free_day": False,
+                "last_logout_snapshot": None,
             },
         )
         return self._hydrate_session(_row_to_dict(row)), True
+
+    async def activate_free_day(
+        self,
+        user: dict[str, Any],
+        session_date: str,
+        tasks: list[dict[str, Any]],
+        now: datetime,
+    ) -> dict[str, Any]:
+        """Activate Free Day on today's IST session and deduct 1 Free Day credit."""
+        user = await self.ensure_monthly_free_days(user, now)
+        balance = int(user.get("free_days_balance") or 0)
+        if balance < 1:
+            raise ValueError("You have 0 Free Day credits available.")
+
+        session, _ = await self.create_or_get_session(
+            user["user_id"], session_date, tasks, now
+        )
+        if session.get("status") == "closed":
+            raise ValueError(f"Today's session ({session_date}) is already closed via /logout.")
+        if session.get("is_free_day"):
+            raise ValueError("Today is already active as a Free Day.")
+
+        updated_session_row = await asyncio.to_thread(
+            self.tables.update_row,
+            database_id=self.db_id,
+            table_id=await self._resolve_table_id(SESSIONS_TABLE),
+            row_id=session["$id"],
+            data={"is_free_day": True},
+        )
+        updated_user_row = await asyncio.to_thread(
+            self.tables.update_row,
+            database_id=self.db_id,
+            table_id=await self._resolve_table_id(USERS_TABLE),
+            row_id=user["$id"],
+            data={
+                "free_days_balance": balance - 1,
+                "free_days_used_month": int(user.get("free_days_used_month") or 0) + 1,
+                "free_days_used_cycle": int(user.get("free_days_used_cycle") or 0) + 1,
+            },
+        )
+        return {
+            "session": self._hydrate_session(_row_to_dict(updated_session_row)),
+            "user": _row_to_dict(updated_user_row),
+        }
 
     async def mark_task_done(
         self, session: dict[str, Any], task_id: str, proof_url: str
@@ -430,18 +602,27 @@ class AppwriteDB:
         now: datetime,
         cycle_info: CycleInfo,
     ) -> dict[str, Any]:
-        """Close today's session, calculate RP/stats, and update the user row."""
+        """Close today's session, calculate RP/stats, save rollback snapshot, and update the user row."""
+        if session.get("status") == "closed":
+            raise ValueError("Session is already closed.")
+
         task_ids = session["task_ids_list"]
         completed_set = set(session["completed_ids_list"])
         total_tasks = len(task_ids)
         completed_count = sum(1 for tid in task_ids if tid in completed_set)
         missed_count = max(0, total_tasks - completed_count)
+        is_free_day = bool(session.get("is_free_day", False))
 
         completion_pct, earned_rp = calculate_day_rp(completed_count, total_tasks)
         is_clean_sweep = total_tasks > 0 and completed_count == total_tasks
 
         prev_cycle_rp = int(user.get("cycle_rp", 0))
         prev_year_rp = int(user.get("year_rp", 0))
+        prev_level = int(user.get("level", 1))
+        prev_tasks_done = int(user.get("tasks_done", 0))
+        prev_tasks_missed = int(user.get("tasks_missed", 0))
+        prev_days_logged = int(user.get("days_logged", 0))
+        prev_clean_sweeps = int(user.get("clean_sweeps", 0))
         prev_rank_name = user.get("locked_rank") or get_cycle_rank(prev_cycle_rp).name
 
         new_year_rp = prev_year_rp + earned_rp
@@ -451,6 +632,22 @@ class AppwriteDB:
         new_locked_rank = None
 
         ranked_up = effective_rank.name != prev_rank_name
+
+        snapshot = {
+            "prev_cycle_rp": prev_cycle_rp,
+            "prev_year_rp": prev_year_rp,
+            "prev_level": prev_level,
+            "prev_tasks_done": prev_tasks_done,
+            "prev_tasks_missed": prev_tasks_missed,
+            "prev_days_logged": prev_days_logged,
+            "prev_clean_sweeps": prev_clean_sweeps,
+            "cycle_rp_delta": earned_rp,
+            "full_year_rp_delta": earned_rp,
+            "level_delta": new_level - prev_level,
+            "completed_count": completed_count,
+            "missed_count": missed_count,
+            "is_clean_sweep": is_clean_sweep,
+        }
 
         updated_session_row = await asyncio.to_thread(
             self.tables.update_row,
@@ -462,6 +659,7 @@ class AppwriteDB:
                 "logged_out_at": now.isoformat(),
                 "completion_pct": completion_pct,
                 "earned_rp": earned_rp,
+                "last_logout_snapshot": json.dumps(snapshot),
             },
         )
 
@@ -475,10 +673,10 @@ class AppwriteDB:
                 "year_rp": new_year_rp,
                 "level": new_level,
                 "locked_rank": new_locked_rank,
-                "tasks_done": int(user.get("tasks_done", 0)) + completed_count,
-                "tasks_missed": int(user.get("tasks_missed", 0)) + missed_count,
-                "days_logged": int(user.get("days_logged", 0)) + 1,
-                "clean_sweeps": int(user.get("clean_sweeps", 0)) + (1 if is_clean_sweep else 0),
+                "tasks_done": prev_tasks_done + completed_count,
+                "tasks_missed": prev_tasks_missed + missed_count,
+                "days_logged": prev_days_logged + 1,
+                "clean_sweeps": prev_clean_sweeps + (1 if is_clean_sweep else 0),
             },
         )
 
@@ -491,9 +689,68 @@ class AppwriteDB:
             "completion_pct": completion_pct,
             "earned_rp": earned_rp,
             "is_clean_sweep": is_clean_sweep,
+            "is_free_day": is_free_day,
             "effective_rank": effective_rank,
             "prev_rank_name": prev_rank_name,
             "ranked_up": ranked_up,
+        }
+
+    async def reopen_session_and_rollback(
+        self, user: dict[str, Any], session: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Reopen today's closed session via /unlogout and roll back its RP, Rank, Level, and stats."""
+        if session.get("status") != "closed":
+            raise ValueError("Today's session is not closed.")
+
+        snap = session.get("last_logout_snapshot_map") or {}
+        if not snap:
+            raise ValueError("No logout snapshot found for today's session; cannot safely roll back.")
+
+        cycle_delta = int(snap.get("cycle_rp_delta", 0))
+        year_delta = int(snap.get("full_year_rp_delta", 0))
+        done_delta = int(snap.get("completed_count", 0))
+        missed_delta = int(snap.get("missed_count", 0))
+        sweep_delta = 1 if snap.get("is_clean_sweep") else 0
+
+        rolled_cycle_rp = max(0, int(user.get("cycle_rp", 0)) - cycle_delta)
+        rolled_year_rp = max(0, int(user.get("year_rp", 0)) - year_delta)
+        rolled_level = calculate_level(rolled_year_rp)
+
+        updated_user_row = await asyncio.to_thread(
+            self.tables.update_row,
+            database_id=self.db_id,
+            table_id=await self._resolve_table_id(USERS_TABLE),
+            row_id=user["$id"],
+            data={
+                "cycle_rp": rolled_cycle_rp,
+                "year_rp": rolled_year_rp,
+                "level": rolled_level,
+                "tasks_done": max(0, int(user.get("tasks_done", 0)) - done_delta),
+                "tasks_missed": max(0, int(user.get("tasks_missed", 0)) - missed_delta),
+                "days_logged": max(0, int(user.get("days_logged", 0)) - 1),
+                "clean_sweeps": max(0, int(user.get("clean_sweeps", 0)) - sweep_delta),
+            },
+        )
+
+        updated_session_row = await asyncio.to_thread(
+            self.tables.update_row,
+            database_id=self.db_id,
+            table_id=await self._resolve_table_id(SESSIONS_TABLE),
+            row_id=session["$id"],
+            data={
+                "status": "open",
+                "logged_out_at": None,
+                "completion_pct": 0.0,
+                "earned_rp": 0,
+                "last_logout_snapshot": None,
+            },
+        )
+
+        return {
+            "user": _row_to_dict(updated_user_row),
+            "session": self._hydrate_session(_row_to_dict(updated_session_row)),
+            "cycle_rp_delta": cycle_delta,
+            "full_year_rp_delta": year_delta,
         }
 
     # ------------------------------------------------------------------

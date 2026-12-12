@@ -364,6 +364,7 @@ def render_logout_card(
     year_rp: int,
     cycle_info: CycleInfo,
     is_clean_sweep: bool,
+    is_free_day: bool = False,
     avatar_bytes: bytes | None = None,
 ) -> io.BytesIO:
     """Render the whole-day /logout summary card as a PNG BytesIO buffer."""
@@ -398,10 +399,16 @@ def render_logout_card(
     phase_text = f"Cycle {cycle_info.cycle_number} • {cycle_info.phase}"
     pw = int(draw.textlength(phase_text, font=f_pill)) + 28
     _draw_pill(draw, px - pw, 52, phase_text, phase_color, font=f_pill, outline=BORDER_COLOR)
+    next_x = px - pw - 10
+    if is_free_day:
+        fd_text = "FREE DAY"
+        fw = int(draw.textlength(fd_text, font=f_pill)) + 28
+        _draw_pill(draw, next_x - fw, 52, fd_text, "#20334A", text_color=ACCENT, font=f_pill, outline=ACCENT)
+        next_x -= fw + 10
     if is_clean_sweep:
         sweep_text = "100% CLEAN SWEEP"
         sw = int(draw.textlength(sweep_text, font=f_pill)) + 28
-        _draw_pill(draw, px - pw - sw - 10, 52, sweep_text, "#1D442B", text_color=GREEN, font=f_pill, outline=GREEN)
+        _draw_pill(draw, next_x - sw, 52, sweep_text, "#1D442B", text_color=GREEN, font=f_pill, outline=GREEN)
 
     # Completion Progress Panel
     draw.rounded_rectangle([48, 134, width - 48, 266], radius=16, fill=PANEL_ALT, outline=BORDER_COLOR, width=1)
@@ -462,6 +469,8 @@ def render_profile_card(
     is_locked: bool,
     oath: str | None = None,
     avatar_bytes: bytes | None = None,
+    is_free_day: bool = False,
+    free_days_balance: int | None = None,
 ) -> io.BytesIO:
     """Render the /profile player stat card as a PNG BytesIO buffer."""
     has_oath = bool(oath and _sanitize_text(oath).strip())
@@ -500,6 +509,15 @@ def render_profile_card(
     lv_text = f"LEVEL {level}"
     lv_w = int(draw.textlength(lv_text, font=f_pill)) + 28
     _draw_pill(draw, width - 108 - lv_w, 51, lv_text, "#1F2A44", font=f_pill, outline=ACCENT)
+    p_cursor = width - 108 - lv_w - 10
+    if is_free_day:
+        fd_text = "FREE DAY ACTIVE"
+        fw = int(draw.textlength(fd_text, font=f_pill)) + 28
+        _draw_pill(draw, p_cursor - fw, 51, fd_text, "#20334A", text_color=ACCENT, font=f_pill, outline=ACCENT)
+    elif free_days_balance is not None:
+        fd_text = f"FREE DAYS: {free_days_balance}"
+        fw = int(draw.textlength(fd_text, font=f_pill)) + 28
+        _draw_pill(draw, p_cursor - fw, 51, fd_text, "#1A1E29", text_color=TEXT_MUTED, font=f_pill, outline=BORDER_COLOR)
 
     y_cursor = 130
 
