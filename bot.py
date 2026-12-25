@@ -284,32 +284,53 @@ class YearArcBot(commands.Bot):
     async def run_midnight_auto_close(
         self, now: datetime | None = None
     ) -> dict[str, Any]:
-        """Auto-close any open sessions from yesterday with gentle pacing."""
+        """Evaluate all registered members for yesterday (IST): close open sessions and penalize skipped days."""
         current_now = now or self.now()
         yesterday_dt = current_now - timedelta(days=1)
         yesterday_str = yesterday_dt.strftime("%Y-%m-%d")
         cycle_info = get_cycle_info(yesterday_dt, self.config.timezone)
 
-        open_sessions = await self.db.get_open_sessions_for_date(yesterday_str)
+        all_users = await self.db.list_all_users()
+        registered_users = [u for u in all_users if u.get("is_registered", False)]
         closed_count = 0
+        skipped_day_count = 0
+        already_closed_count = 0
         summary_channel = self.get_channel_or_fallback(self.config.summary_channel_id)
 
-        for sess in open_sessions:
-            uid_str = str(sess["user_id"])
+        for user_row in registered_users:
+            uid_str = str(user_row["user_id"])
             uid_int = int(uid_str)
             async with self.get_user_lock(uid_int):
-                fresh = await self.db.get_session(uid_int, yesterday_str)
-                if fresh is None or fresh.get("status") != "open":
+                fresh_user = await self.db.get_user(uid_int)
+                if fresh_user is None or not fresh_user.get("is_registered", False):
                     continue
-                user = await self.db.get_user(uid_int)
-                if user is None:
+
+                sess = await self.db.get_session(uid_int, yesterday_str)
+                if sess is not None and sess.get("status") == "closed":
+                    already_closed_count += 1
+                    continue
+
+                was_skipped_checkin = False
+                if sess is None:
+                    tasks_list = await self.db.get_user_tasks(uid_int)
+                    if not tasks_list:
+                        continue
+                    sess, _ = await self.db.create_or_get_session(
+                        uid_int, yesterday_str, tasks_list, current_now
+                    )
+                    was_skipped_checkin = True
+
+                if sess.get("status") == "closed":
+                    already_closed_count += 1
                     continue
 
                 result = await self.db.close_session_and_update_user(
-                    user, fresh, current_now, cycle_info
+                    fresh_user, sess, current_now, cycle_info
                 )
                 self.invalidate_user_cache(uid_int)
                 closed_count += 1
+                if was_skipped_checkin:
+                    skipped_day_count += 1
 
                 if summary_channel is not None:
                     updated_user = result["user"]
@@ -335,8 +356,13 @@ class YearArcBot(commands.Bot):
                     card_file = discord.File(card_buf, filename=f"autoclose_{uid_str}_{yesterday_str}.png")
                     fd_note = " • **Free Day**" if result["is_free_day"] else ""
                     rp_str = f"+{result['earned_rp']:,} RP" if result['earned_rp'] >= 0 else f"{result['earned_rp']:,} RP"
+                    title_prefix = (
+                        "Midnight Auto-Close (Missed Check-In)"
+                        if was_skipped_checkin
+                        else "Midnight Auto-Close"
+                    )
                     embed = discord.Embed(
-                        title=f"Midnight Auto-Close — {shown_name} ({yesterday_str})",
+                        title=f"{title_prefix} — {shown_name} ({yesterday_str})",
                         description=(
                             f"Completion: **{result['completion_pct']:.1f}%** "
                             f"({result['completed_count']}/{result['total_tasks']}) • "
@@ -349,7 +375,12 @@ class YearArcBot(commands.Bot):
 
             await asyncio.sleep(0.35)
 
-        return {"date": yesterday_str, "closed_count": closed_count}
+        return {
+            "date": yesterday_str,
+            "closed_count": closed_count,
+            "skipped_day_count": skipped_day_count,
+            "already_closed_count": already_closed_count,
+        }
 
     @tasks.loop(time=time(hour=0, minute=0, tzinfo=ZoneInfo("Asia/Kolkata")))
     async def midnight_auto_close(self) -> None:
