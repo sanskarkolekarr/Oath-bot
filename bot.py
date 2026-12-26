@@ -167,6 +167,29 @@ class YearArcBot(commands.Bot):
     async def before_cycle_watcher(self) -> None:
         await self.wait_until_ready()
 
+    async def resolve_vision_board_url(self, user_doc: dict[str, Any]) -> str | None:
+        """Fetch a fresh Discord attachment URL from the user's saved vision board message."""
+        vb_ch_id = user_doc.get("vision_board_channel_id")
+        vb_msg_id = user_doc.get("vision_board_message_id")
+        fallback_url = user_doc.get("vision_board_url")
+
+        if vb_ch_id and vb_msg_id:
+            try:
+                ch = self.get_channel(int(vb_ch_id)) or await self.fetch_channel(int(vb_ch_id))
+                if isinstance(ch, discord.abc.Messageable):
+                    msg = await ch.fetch_message(int(vb_msg_id))
+                    if msg.attachments:
+                        return msg.attachments[0].url
+                    if msg.embeds and msg.embeds[0].image and msg.embeds[0].image.url:
+                        return msg.embeds[0].image.url
+            except (discord.DiscordException, ValueError) as exc:
+                logger.warning(
+                    "Could not refresh vision board URL for user %s: %s",
+                    user_doc.get("user_id"),
+                    exc,
+                )
+        return str(fallback_url) if fallback_url else None
+
     async def run_monday_aim_reminder(
         self, now: datetime | None = None
     ) -> dict[str, Any]:
@@ -210,13 +233,21 @@ class YearArcBot(commands.Bot):
             days = int(u.get("days_logged", 0))
             sweeps = int(u.get("clean_sweeps", 0))
 
+            vb_url = await self.resolve_vision_board_url(u)
+            vb_caption = u.get("vision_board_caption")
+            prompt_line = (
+                "You set this aim when you took the Oath. Look at your last 7 days—"
+                "are you actually on the path of that stuff, or just staying busy?"
+            )
+            desc = f"**Your Oath:**\n> *{oath_text}*\n\n{prompt_line}"
+            if vb_url and vb_caption:
+                desc += f"\n\n**Vision Board:** *{vb_caption}*"
+            elif not vb_url:
+                desc += "\n\n*Tip: Upload your vision board with `/vision-board` so it shows up here every Monday.*"
+
             embed = discord.Embed(
                 title="Monday Weekly Aim Check-In",
-                description=(
-                    f"**Your Oath:**\n> *{oath_text}*\n\n"
-                    "You set this aim when you took the Oath. Look at your last 7 days—"
-                    "are you actually getting closer to it, or just staying busy?"
-                ),
+                description=desc,
                 color=c_rank.color_int,
             )
             embed.add_field(
@@ -232,7 +263,9 @@ class YearArcBot(commands.Bot):
                 ),
                 inline=False,
             )
-            embed.set_footer(text="Season focus shifted? Update it anytime with /update-oath.")
+            if vb_url:
+                embed.set_image(url=vb_url)
+            embed.set_footer(text="Season focus shifted? Update it anytime with /update-oath or /vision-board.")
 
             try:
                 discord_user = self.get_user(uid_int) or await self.fetch_user(uid_int)
@@ -551,7 +584,8 @@ def register_commands(bot: YearArcBot) -> None:
         embed.add_field(
             name="4. Stats & Recovery",
             value=(
-                "• `/leaderboard`, `/profile [member]`, `/history [member]`, `/unlogout` (same-day before `00:00` IST)."
+                "• `/leaderboard`, `/profile [member]`, `/history [member]`, `/unlogout` (same-day before `00:00` IST).\n"
+                "• `/vision-board` — Upload or replace your vision board image (shown in your Monday `10:00` AM IST check-in DM)."
             ),
             inline=False,
         )
@@ -1268,6 +1302,82 @@ def register_commands(bot: YearArcBot) -> None:
             f"Updated your Year-Arc Oath:\n> *{clean_oath}*",
             ephemeral=True,
         )
+
+    @bot.tree.command(name="vision-board", description="Upload or replace your Vision Board image for Monday check-ins.")
+    @app_commands.describe(
+        image="Your Vision Board image (image/*)",
+        caption="Optional caption / reminder to display with your Vision Board",
+    )
+    async def vision_board_cmd(
+        interaction: discord.Interaction,
+        image: discord.Attachment,
+        caption: str | None = None,
+    ) -> None:
+        await interaction.response.defer(ephemeral=True)
+        async with bot.get_user_lock(interaction.user.id):
+            user = await _require_registered(bot, interaction)
+            if user is None:
+                return
+
+            if not image.content_type or not image.content_type.startswith("image/"):
+                await interaction.followup.send(
+                    "Please attach a valid image file (`image/*`) for your Vision Board.",
+                    ephemeral=True,
+                )
+                return
+
+            vb_channel = bot.get_channel(bot.config.vision_board_channel_id)
+            if vb_channel is None:
+                try:
+                    vb_channel = await bot.fetch_channel(bot.config.vision_board_channel_id)
+                except discord.DiscordException:
+                    vb_channel = None
+
+            if not isinstance(vb_channel, discord.abc.Messageable):
+                await interaction.followup.send(
+                    f"Vision Board channel (`{bot.config.vision_board_channel_id}`) is not accessible.",
+                    ephemeral=True,
+                )
+                return
+
+            image_bytes = await image.read()
+            filename = image.filename or "vision_board.png"
+            shown_name = user.get("display_name") or interaction.user.display_name
+            clean_caption = caption.strip()[:256] if caption and caption.strip() else None
+
+            vb_embed = discord.Embed(
+                title=f"🖼️ Vision Board — {shown_name}",
+                description=(
+                    f"**Member:** {interaction.user.mention}"
+                    + (f"\n> *{clean_caption}*" if clean_caption else "")
+                ),
+                color=0x7AA2F7,
+            )
+            vb_embed.set_image(url=f"attachment://{filename}")
+
+            vb_file = discord.File(io.BytesIO(image_bytes), filename=filename)
+            sent_msg = await vb_channel.send(embed=vb_embed, file=vb_file)
+
+            stored_url = image.url
+            if sent_msg.attachments:
+                stored_url = sent_msg.attachments[0].url
+            elif sent_msg.embeds and sent_msg.embeds[0].image and sent_msg.embeds[0].image.url:
+                stored_url = sent_msg.embeds[0].image.url
+
+            await bot.db.update_user_vision_board(
+                user_id=interaction.user.id,
+                channel_id=bot.config.vision_board_channel_id,
+                message_id=sent_msg.id,
+                url=stored_url,
+                caption=clean_caption,
+                now=bot.now(),
+            )
+
+            await interaction.followup.send(
+                f"🖼️ Saved your Vision Board in <#{bot.config.vision_board_channel_id}>! "
+                "It will be attached directly inside your Monday `10:00` AM IST check-in DM.",
+                ephemeral=True,
+            )
 
     # ------------------------------------------------------------------
     # /leaderboard, /profile, /history

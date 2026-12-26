@@ -291,6 +291,34 @@ class AppwriteDB:
         )
         return _row_to_dict(row)
 
+    async def update_user_vision_board(
+        self,
+        user_id: int | str,
+        channel_id: int | str,
+        message_id: int | str,
+        url: str,
+        caption: str | None,
+        now: datetime,
+    ) -> dict[str, Any] | None:
+        """Save or replace a registered user's Vision Board metadata."""
+        user = await self.get_user(user_id)
+        if user is None:
+            return None
+        row = await asyncio.to_thread(
+            self.tables.update_row,
+            database_id=self.db_id,
+            table_id=await self._resolve_table_id(USERS_TABLE),
+            row_id=user["$id"],
+            data={
+                "vision_board_channel_id": str(channel_id),
+                "vision_board_message_id": str(message_id),
+                "vision_board_url": url,
+                "vision_board_caption": caption.strip()[:256] if caption and caption.strip() else None,
+                "vision_board_updated_at": now.isoformat(),
+            },
+        )
+        return _row_to_dict(row)
+
     async def ensure_monthly_free_days(
         self, user: dict[str, Any], now: datetime
     ) -> dict[str, Any]:

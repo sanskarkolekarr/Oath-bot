@@ -13,6 +13,7 @@ load_dotenv()
 MIN_DAILY_TASKS = 5
 MONTHLY_FREE_DAYS = 2
 ADMIN_USER_ID = 1352655456622870528
+DEFAULT_VISION_BOARD_CHANNEL_ID = 1586312545298423808
 
 USERS_TABLE = "users"
 TASKS_TABLE = "tasks"
@@ -46,6 +47,7 @@ class Config:
     leaderboard_channel_id: int
     announcement_channel_id: int
     commands_channel_id: int
+    vision_board_channel_id: int
     oath_role_id: int
     oath_role_name: str
     guide_doc_url: str
@@ -67,6 +69,9 @@ class Config:
             leaderboard_channel_id=_parse_int_env("LEADERBOARD_CHANNEL_ID", 0),
             announcement_channel_id=_parse_int_env("ANNOUNCEMENT_CHANNEL_ID", 0),
             commands_channel_id=_parse_int_env("COMMANDS_CHANNEL_ID", 0),
+            vision_board_channel_id=_parse_int_env(
+                "VISION_BOARD_CHANNEL_ID", DEFAULT_VISION_BOARD_CHANNEL_ID
+            ),
             oath_role_id=_parse_int_env("OATH_ROLE_ID", 0),
             oath_role_name=os.getenv("OATH_ROLE_NAME", "Oath Member").strip() or "Oath Member",
             guide_doc_url=os.getenv("GUIDE_DOC_URL", "").strip(),
