@@ -195,6 +195,22 @@ class AppwriteDB:
                 return _row_to_dict(row)
 
 
+    async def set_last_task_edit_at(
+        self, user_id: int | str, now: datetime
+    ) -> dict[str, Any] | None:
+        """Record the timestamp of the user's most recent task list edit."""
+        user = await self.get_user(user_id)
+        if user is None:
+            return None
+        row = await asyncio.to_thread(
+            self.tables.update_row,
+            database_id=self.db_id,
+            table_id=await self._resolve_table_id(USERS_TABLE),
+            row_id=user["$id"],
+            data={"last_task_edit_at": now.isoformat()},
+        )
+        return _row_to_dict(row)
+
             return existing
 
         payload = {
@@ -229,6 +245,22 @@ class AppwriteDB:
         )
         return _row_to_dict(row)
 
+
+    async def set_last_task_edit_at(
+        self, user_id: int | str, now: datetime
+    ) -> dict[str, Any] | None:
+        """Record the timestamp of the user's most recent task list edit."""
+        user = await self.get_user(user_id)
+        if user is None:
+            return None
+        row = await asyncio.to_thread(
+            self.tables.update_row,
+            database_id=self.db_id,
+            table_id=await self._resolve_table_id(USERS_TABLE),
+            row_id=user["$id"],
+            data={"last_task_edit_at": now.isoformat()},
+        )
+        return _row_to_dict(row)
 
     async def complete_registration(
         self,
@@ -293,6 +325,22 @@ class AppwriteDB:
         )
         return _row_to_dict(row)
 
+
+    async def set_last_task_edit_at(
+        self, user_id: int | str, now: datetime
+    ) -> dict[str, Any] | None:
+        """Record the timestamp of the user's most recent task list edit."""
+        user = await self.get_user(user_id)
+        if user is None:
+            return None
+        row = await asyncio.to_thread(
+            self.tables.update_row,
+            database_id=self.db_id,
+            table_id=await self._resolve_table_id(USERS_TABLE),
+            row_id=user["$id"],
+            data={"last_task_edit_at": now.isoformat()},
+        )
+        return _row_to_dict(row)
 
     async def update_user_vision_board(
         self,
@@ -400,6 +448,22 @@ class AppwriteDB:
         return _row_to_dict(row)
 
 
+    async def set_last_task_edit_at(
+        self, user_id: int | str, now: datetime
+    ) -> dict[str, Any] | None:
+        """Record the timestamp of the user's most recent task list edit."""
+        user = await self.get_user(user_id)
+        if user is None:
+            return None
+        row = await asyncio.to_thread(
+            self.tables.update_row,
+            database_id=self.db_id,
+            table_id=await self._resolve_table_id(USERS_TABLE),
+            row_id=user["$id"],
+            data={"last_task_edit_at": now.isoformat()},
+        )
+        return _row_to_dict(row)
+
     async def admin_adjust_user(
         self,
         user_id: int | str,
@@ -434,6 +498,22 @@ class AppwriteDB:
         return _row_to_dict(row)
 
 
+    async def set_last_task_edit_at(
+        self, user_id: int | str, now: datetime
+    ) -> dict[str, Any] | None:
+        """Record the timestamp of the user's most recent task list edit."""
+        user = await self.get_user(user_id)
+        if user is None:
+            return None
+        row = await asyncio.to_thread(
+            self.tables.update_row,
+            database_id=self.db_id,
+            table_id=await self._resolve_table_id(USERS_TABLE),
+            row_id=user["$id"],
+            data={"last_task_edit_at": now.isoformat()},
+        )
+        return _row_to_dict(row)
+
     async def list_all_users(self) -> list[dict[str, Any]]:
         return await self._list_all_rows(USERS_TABLE)
 
@@ -465,6 +545,22 @@ class AppwriteDB:
         )
         return _row_to_dict(row)
 
+
+    async def set_last_task_edit_at(
+        self, user_id: int | str, now: datetime
+    ) -> dict[str, Any] | None:
+        """Record the timestamp of the user's most recent task list edit."""
+        user = await self.get_user(user_id)
+        if user is None:
+            return None
+        row = await asyncio.to_thread(
+            self.tables.update_row,
+            database_id=self.db_id,
+            table_id=await self._resolve_table_id(USERS_TABLE),
+            row_id=user["$id"],
+            data={"last_task_edit_at": now.isoformat()},
+        )
+        return _row_to_dict(row)
 
     async def remove_task(self, user_id: int | str, task_id: str) -> dict[str, Any] | None:
         uid = str(user_id)
