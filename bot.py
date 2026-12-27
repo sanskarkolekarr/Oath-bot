@@ -499,6 +499,58 @@ def _normalize_task_query(raw: str) -> str:
     return cleaned.strip().lower()
 
 
+TASK_EDIT_COOLDOWN = timedelta(days=7)
+
+
+def check_task_edit_allowed(
+    user: dict[str, Any],
+    session: dict[str, Any] | None,
+    now: datetime,
+    tz: ZoneInfo | None = None,
+) -> tuple[bool, str | None]:
+    """Return (allowed, error_message) enforcing no mid-day edits and a 7-day cooldown."""
+    if session is not None and session.get("status") == "open":
+        return (
+            False,
+            "You cannot edit your daily tasks while today's `/checkin` session is open. "
+            "Complete or `/logout` first.",
+        )
+
+    raw_last = user.get("last_task_edit_at")
+    if raw_last:
+        try:
+            last_dt = datetime.fromisoformat(str(raw_last))
+            ist = tz or ZoneInfo("Asia/Kolkata")
+            if last_dt.tzinfo is None:
+                last_dt = last_dt.replace(tzinfo=ist)
+            else:
+                last_dt = last_dt.astimezone(ist)
+
+            cur_dt = now.replace(tzinfo=ist) if now.tzinfo is None else now.astimezone(ist)
+            next_allowed = last_dt + TASK_EDIT_COOLDOWN
+            if cur_dt < next_allowed:
+                rem = next_allowed - cur_dt
+                total_mins = max(1, int(rem.total_seconds() // 60))
+                days, rem_mins = divmod(total_mins, 1440)
+                hours, mins = divmod(rem_mins, 60)
+                parts = []
+                if days:
+                    parts.append(f"{days}d")
+                if hours or days:
+                    parts.append(f"{hours}h")
+                parts.append(f"{mins}m")
+                next_str = next_allowed.strftime("%a, %b %d at %I:%M %p IST").replace(" 0", " ")
+                return (
+                    False,
+                    f"Task list is locked for another **{' '.join(parts)}**. "
+                    f"Next edit available: **{next_str}**.",
+                )
+        except ValueError:
+            pass
+
+    return True, None
+
+
 def _parse_task_input(raw: str) -> list[str]:
     """Split newline or comma-separated tasks into clean non-empty titles."""
     parts = re.split(r"[\n,]+", raw)
@@ -573,7 +625,7 @@ def register_commands(bot: YearArcBot) -> None:
         embed.add_field(
             name="3. RP Math & 3 Progression Tracks",
             value=(
-                f"• Minimum **{MIN_DAILY_TASKS}** daily non-negotiables (`/edit-task` live-syncs open sessions).\n"
+                f"• Minimum **{MIN_DAILY_TASKS}** daily non-negotiables (`/edit-task`; can only be changed **once every 7 days**, and never during an active `/checkin` session).\n"
                 "• **Daily RP:** `+10 RP` per `1%` completed, `-5 RP` per `1%` missed (`0` penalty on Free Days).\n"
                 "• **Level (Lifetime Prestige):** Gains `+10 RP` per `1%` done (never deducted, never resets; progressive curve capped at `14,250 RP`/lvl from Lv. 50+).\n"
                 "• **Cycle Rank:** Net RP across 4-month cycles (`85,000+` = **Oathkeeper**; resets Jan 1, May 1, Sep 1).\n"
@@ -859,9 +911,22 @@ def register_commands(bot: YearArcBot) -> None:
             now = bot.now()
             session_date = now.strftime("%Y-%m-%d")
             async with bot.get_user_lock(modal_interaction.user.id):
+                fresh_user = await bot.db.get_user(modal_interaction.user.id)
+                if fresh_user is None:
+                    await modal_interaction.followup.send("User not found.", ephemeral=True)
+                    return
+                today_sess = await bot.db.get_session(modal_interaction.user.id, session_date)
+                allowed, block_msg = check_task_edit_allowed(
+                    fresh_user, today_sess, now, bot.config.timezone
+                )
+                if not allowed:
+                    await modal_interaction.followup.send(block_msg, ephemeral=True)
+                    return
+
                 updated_tasks = await bot.db.replace_user_tasks(
                     modal_interaction.user.id, deduped, now
                 )
+                await bot.db.set_last_task_edit_at(modal_interaction.user.id, now)
                 synced_session = await bot.db.sync_open_session_tasks(
                     modal_interaction.user.id, session_date, updated_tasks
                 )
@@ -874,11 +939,12 @@ def register_commands(bot: YearArcBot) -> None:
                     )
 
             lines = [f"{idx}. **{t['title']}**" for idx, t in enumerate(updated_tasks, start=1)]
-            desc = "\n".join(lines)
+            next_edit_dt = (now + TASK_EDIT_COOLDOWN).strftime("%a, %b %d at %I:%M %p IST").replace(" 0", " ")
+            desc = "\n".join(lines) + f"\n\n🔒 Next task edit available: **{next_edit_dt}**."
             if synced_session is not None:
                 done_cnt = len(synced_session["completed_ids_list"])
                 total_cnt = len(synced_session["task_ids_list"])
-                desc += f"\n\n🔄 Today's open session was synced (**{done_cnt}/{total_cnt}** completed)."
+                desc += f"\n🔄 Today's open session was synced (**{done_cnt}/{total_cnt}** completed)."
 
             embed = discord.Embed(
                 title=f"Daily Non-Negotiables Updated ({len(updated_tasks)})",
@@ -889,11 +955,18 @@ def register_commands(bot: YearArcBot) -> None:
 
     @bot.tree.command(
         name="edit-task",
-        description="View and edit your daily non-negotiables (remove unwanted or add new ones).",
+        description="View and edit your daily non-negotiables (once every 7 days, outside active /checkin).",
     )
     async def edit_task_cmd(interaction: discord.Interaction) -> None:
         user = await _require_registered(bot, interaction)
         if user is None:
+            return
+        now = bot.now()
+        session_date = now.strftime("%Y-%m-%d")
+        today_sess = await bot.get_cached_session(interaction.user.id, session_date)
+        allowed, block_msg = check_task_edit_allowed(user, today_sess, now, bot.config.timezone)
+        if not allowed:
+            await interaction.response.send_message(block_msg, ephemeral=True)
             return
         tasks_list = await bot.get_cached_tasks(interaction.user.id)
         await interaction.response.send_modal(EditTasksModal(tasks_list))
