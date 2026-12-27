@@ -193,24 +193,6 @@ class AppwriteDB:
                     data=updates,
                 )
                 return _row_to_dict(row)
-
-
-    async def set_last_task_edit_at(
-        self, user_id: int | str, now: datetime
-    ) -> dict[str, Any] | None:
-        """Record the timestamp of the user's most recent task list edit."""
-        user = await self.get_user(user_id)
-        if user is None:
-            return None
-        row = await asyncio.to_thread(
-            self.tables.update_row,
-            database_id=self.db_id,
-            table_id=await self._resolve_table_id(USERS_TABLE),
-            row_id=user["$id"],
-            data={"last_task_edit_at": now.isoformat()},
-        )
-        return _row_to_dict(row)
-
             return existing
 
         payload = {
