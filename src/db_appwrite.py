@@ -499,6 +499,108 @@ class AppwriteDB:
     async def list_all_users(self) -> list[dict[str, Any]]:
         return await self._list_all_rows(USERS_TABLE)
 
+    async def find_user_for_admin_removal(self, identifier: str) -> dict[str, Any] | None:
+        """Look up a single user document by exact Appwrite $id first, then by Discord user_id."""
+        ident = str(identifier).strip()
+        if not ident:
+            return None
+        users_table_id = await self._resolve_table_id(USERS_TABLE)
+        try:
+            row = await asyncio.to_thread(
+                self.tables.get_row,
+                database_id=self.db_id,
+                table_id=users_table_id,
+                row_id=ident,
+            )
+            return _row_to_dict(row)
+        except AppwriteException as exc:
+            if exc.code != 404:
+                raise
+
+        res = await asyncio.to_thread(
+            self.tables.list_rows,
+            database_id=self.db_id,
+            table_id=users_table_id,
+            queries=[Query.equal("user_id", ident), Query.limit(1)],
+        )
+        if not res.rows:
+            return None
+        return _row_to_dict(res.rows[0])
+
+    async def preview_or_remove_user(
+        self,
+        user_doc: dict[str, Any],
+        delete_related: bool = True,
+        confirm: bool = False,
+    ) -> dict[str, Any]:
+        """Dry-run preview or permanently delete a single user document and optional related rows."""
+        doc_id = str(user_doc["$id"])
+        uid = str(user_doc.get("user_id") or "").strip()
+
+        tasks_rows: list[dict[str, Any]] = []
+        sessions_rows: list[dict[str, Any]] = []
+        history_rows: list[dict[str, Any]] = []
+        shared_user_id_exists = False
+
+        if delete_related and uid:
+            same_uid_users = await self._list_all_rows(
+                USERS_TABLE, [Query.equal("user_id", uid)]
+            )
+            shared_user_id_exists = any(
+                str(r.get("$id")) != doc_id for r in same_uid_users
+            )
+            tasks_rows = await self._list_all_rows(
+                TASKS_TABLE, [Query.equal("user_id", uid)]
+            )
+            sessions_rows = await self._list_all_rows(
+                SESSIONS_TABLE, [Query.equal("user_id", uid)]
+            )
+            history_rows = await self._list_all_rows(
+                CYCLE_HISTORY_TABLE, [Query.equal("user_id", uid)]
+            )
+
+        summary = {
+            "doc_id": doc_id,
+            "user_id": uid,
+            "display_name": user_doc.get("display_name") or user_doc.get("username") or uid,
+            "cycle_rp": int(user_doc.get("cycle_rp") or 0),
+            "level": int(user_doc.get("level") or 1),
+            "tasks_count": len(tasks_rows),
+            "sessions_count": len(sessions_rows),
+            "history_count": len(history_rows),
+            "shared_user_id_exists": shared_user_id_exists,
+            "deleted": False,
+        }
+
+        if not confirm:
+            return summary
+
+        if delete_related and uid and not shared_user_id_exists:
+            for table_name, rows in (
+                (TASKS_TABLE, tasks_rows),
+                (SESSIONS_TABLE, sessions_rows),
+                (CYCLE_HISTORY_TABLE, history_rows),
+            ):
+                if not rows:
+                    continue
+                resolved_tid = await self._resolve_table_id(table_name)
+                for row in rows:
+                    await asyncio.to_thread(
+                        self.tables.delete_row,
+                        database_id=self.db_id,
+                        table_id=resolved_tid,
+                        row_id=row["$id"],
+                    )
+
+        await asyncio.to_thread(
+            self.tables.delete_row,
+            database_id=self.db_id,
+            table_id=await self._resolve_table_id(USERS_TABLE),
+            row_id=doc_id,
+        )
+        summary["deleted"] = True
+        return summary
+
     # ------------------------------------------------------------------
     # Tasks (Daily Non-Negotiables)
     # ------------------------------------------------------------------

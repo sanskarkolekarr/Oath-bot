@@ -2249,6 +2249,121 @@ def register_commands(bot: YearArcBot) -> None:
             logger.exception("Error in /admin-run-midnight: %s", exc)
             await interaction.followup.send(f"Admin midnight error: `{exc}`", ephemeral=True)
 
+    async def admin_remove_user_autocomplete(
+        interaction: discord.Interaction,
+        current: str,
+    ) -> list[app_commands.Choice[str]]:
+        if str(interaction.user.id).strip() != str(ADMIN_USER_ID):
+            return []
+        try:
+            all_users = await bot.db.list_all_users()
+            query = (current or "").strip().lower()
+            choices: list[app_commands.Choice[str]] = []
+            for u in all_users:
+                doc_id = str(u.get("$id") or "").strip()
+                uid = str(u.get("user_id") or "").strip()
+                if not doc_id:
+                    continue
+                name = str(u.get("display_name") or u.get("username") or uid or "Unknown").strip()
+                cycle_rp = int(u.get("cycle_rp") or 0)
+                if query and (
+                    query not in name.lower()
+                    and query not in uid.lower()
+                    and query not in doc_id.lower()
+                ):
+                    continue
+                label = f"{name} ({cycle_rp:,} RP) — {uid or doc_id}"[:100]
+                choices.append(app_commands.Choice(name=label, value=doc_id))
+                if len(choices) >= 25:
+                    break
+            return choices
+        except Exception as exc:
+            logger.warning("Autocomplete error in /admin-remove-user: %s", exc)
+            return []
+
+    @bot.tree.command(
+        name="admin-remove-user",
+        description="[Admin] Preview or remove a single duplicate/test/inactive user record from Appwrite.",
+    )
+    @app_commands.allowed_installs(guilds=True, users=True)
+    @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+    @app_commands.autocomplete(user_id=admin_remove_user_autocomplete)
+    @app_commands.describe(
+        user_id="Discord User ID or Appwrite document $id (pick from dropdown to distinguish duplicates)",
+        delete_related="Also delete related tasks, sessions, and cycle history (default True)",
+        confirm="Set True to permanently delete; False runs a dry-run preview (default False)",
+    )
+    async def admin_remove_user_cmd(
+        interaction: discord.Interaction,
+        user_id: str,
+        delete_related: bool = True,
+        confirm: bool = False,
+    ) -> None:
+        await interaction.response.defer(ephemeral=True)
+        if not await _require_admin(interaction):
+            return
+
+        try:
+            target_doc = await bot.db.find_user_for_admin_removal(user_id)
+            if target_doc is None:
+                await interaction.followup.send(
+                    f"No user record found matching `{user_id}`.", ephemeral=True
+                )
+                return
+
+            res = await bot.db.preview_or_remove_user(
+                target_doc,
+                delete_related=delete_related,
+                confirm=confirm,
+            )
+
+            if res["deleted"]:
+                uid_str = res["user_id"]
+                if uid_str.isdigit():
+                    uid_int = int(uid_str)
+                    bot.invalidate_user_cache(uid_int)
+                    bot._tasks_cache.pop(uid_int, None)
+
+            mode_title = (
+                "Admin Remove User — DELETED"
+                if res["deleted"]
+                else "Admin Remove User — DRY-RUN PREVIEW"
+            )
+            related_line = (
+                f"• **Tasks:** `{res['tasks_count']}`\n"
+                f"• **Sessions:** `{res['sessions_count']}`\n"
+                f"• **Cycle History:** `{res['history_count']}`"
+                if delete_related
+                else "• **Related Records:** Skipped (`delete_related=False`)"
+            )
+            shared_note = (
+                "\n\n⚠️ Another `users` document shares this Discord `user_id`, so related "
+                "`tasks`/`day_sessions`/`cycle_history` rows were preserved."
+                if delete_related and res["shared_user_id_exists"]
+                else ""
+            )
+            footer_note = (
+                "\n\nRe-run with `confirm:True` to permanently delete this exact document."
+                if not res["deleted"]
+                else ""
+            )
+
+            embed = discord.Embed(
+                title=mode_title,
+                description=(
+                    f"• **Display Name:** {res['display_name']}\n"
+                    f"• **Discord User ID:** `{res['user_id']}`\n"
+                    f"• **Appwrite `$id`:** `{res['doc_id']}`\n"
+                    f"• **Cycle RP:** `{res['cycle_rp']:,}` • **Level:** `{res['level']}`\n\n"
+                    f"{related_line}{shared_note}{footer_note}"
+                )[:4000],
+                color=0xF85149 if res["deleted"] else 0x7AA2F7,
+            )
+            await interaction.followup.send(embed=embed, ephemeral=True)
+        except Exception as exc:
+            logger.exception("Error in /admin-remove-user for %s: %s", user_id, exc)
+            await interaction.followup.send(f"Admin remove-user error: `{exc}`", ephemeral=True)
+
 
 def main() -> None:
     config = Config.from_env()
