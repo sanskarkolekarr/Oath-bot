@@ -315,104 +315,170 @@ class YearArcBot(commands.Bot):
         await self.wait_until_ready()
 
     async def run_midnight_auto_close(
-        self, now: datetime | None = None
+        self, now: datetime | None = None, dry_run: bool = False
     ) -> dict[str, Any]:
         """Evaluate all registered members for yesterday (IST): close open sessions and penalize skipped days."""
-        current_now = now or self.now()
+        ist = ZoneInfo("Asia/Kolkata")
+        if now is None:
+            current_now = datetime.now(ist)
+        elif now.tzinfo is None:
+            current_now = now.replace(tzinfo=ist)
+        else:
+            current_now = now.astimezone(ist)
+
         yesterday_dt = current_now - timedelta(days=1)
-        yesterday_str = yesterday_dt.strftime("%Y-%m-%d")
-        cycle_info = get_cycle_info(yesterday_dt, self.config.timezone)
+        yesterday_str = yesterday_dt.date().isoformat()
+        cycle_info = get_cycle_info(yesterday_dt, ist)
+        logger.info("Running midnight auto-close for yesterday_ist=%s (dry_run=%s)", yesterday_str, dry_run)
 
         all_users = await self.db.list_all_users()
         registered_users = [u for u in all_users if u.get("is_registered", False)]
         closed_count = 0
         skipped_day_count = 0
         already_closed_count = 0
+        error_count = 0
+        details: list[dict[str, Any]] = []
         summary_channel = self.get_channel_or_fallback(self.config.summary_channel_id)
 
         for user_row in registered_users:
             uid_str = str(user_row["user_id"])
             uid_int = int(uid_str)
-            async with self.get_user_lock(uid_int):
-                fresh_user = await self.db.get_user(uid_int)
-                if fresh_user is None or not fresh_user.get("is_registered", False):
-                    continue
-
-                sess = await self.db.get_session(uid_int, yesterday_str)
-                if sess is not None and sess.get("status") == "closed":
-                    already_closed_count += 1
-                    continue
-
-                was_skipped_checkin = False
-                if sess is None:
-                    tasks_list = await self.db.get_user_tasks(uid_int)
-                    if not tasks_list:
+            alias = user_row.get("display_name") or user_row.get("username") or uid_str
+            try:
+                async with self.get_user_lock(uid_int):
+                    fresh_user = await self.db.get_user(uid_int)
+                    if fresh_user is None or not fresh_user.get("is_registered", False):
                         continue
-                    sess, _ = await self.db.create_or_get_session(
-                        uid_int, yesterday_str, tasks_list, current_now
-                    )
-                    was_skipped_checkin = True
 
-                if sess.get("status") == "closed":
-                    already_closed_count += 1
-                    continue
+                    sess = await self.db.get_session(uid_int, yesterday_str)
+                    if sess is not None and sess.get("status") == "closed":
+                        already_closed_count += 1
+                        details.append({"user_id": uid_str, "name": alias, "outcome": "already_logged_out", "net_rp": 0})
+                        logger.info("Midnight [%s] %s (%s): already_logged_out", yesterday_str, alias, uid_str)
+                        continue
 
-                result = await self.db.close_session_and_update_user(
-                    fresh_user, sess, current_now, cycle_info
-                )
-                self.invalidate_user_cache(uid_int)
-                closed_count += 1
-                if was_skipped_checkin:
-                    skipped_day_count += 1
+                    was_skipped_checkin = False
+                    tasks_list: list[dict[str, Any]] = []
+                    if sess is None:
+                        tasks_list = await self.db.get_user_tasks(uid_int)
+                        if not tasks_list:
+                            details.append({"user_id": uid_str, "name": alias, "outcome": "no_tasks", "net_rp": 0})
+                            logger.info("Midnight [%s] %s (%s): no_tasks", yesterday_str, alias, uid_str)
+                            continue
+                        was_skipped_checkin = True
 
-                if summary_channel is not None:
-                    updated_user = result["user"]
-                    shown_name = updated_user.get("display_name") or updated_user.get("username") or uid_str
-                    effective_rank = result["effective_rank"]
-                    card_buf = await asyncio.to_thread(
-                        render_logout_card,
-                        display_name=shown_name,
-                        session_date=yesterday_str,
-                        completion_pct=result["completion_pct"],
-                        earned_rp=result["earned_rp"],
-                        completed_count=result["completed_count"],
-                        missed_count=result["missed_count"],
-                        total_tasks=result["total_tasks"],
-                        rank=effective_rank,
-                        level=int(updated_user["level"]),
-                        cycle_rp=int(updated_user["cycle_rp"]),
-                        year_rp=int(updated_user["year_rp"]),
-                        cycle_info=cycle_info,
-                        is_clean_sweep=result["is_clean_sweep"],
-                        is_free_day=result["is_free_day"],
-                    )
-                    card_file = discord.File(card_buf, filename=f"autoclose_{uid_str}_{yesterday_str}.png")
-                    fd_note = " • **Free Day**" if result["is_free_day"] else ""
-                    rp_str = f"+{result['earned_rp']:,} RP" if result['earned_rp'] >= 0 else f"{result['earned_rp']:,} RP"
-                    title_prefix = (
-                        "Midnight Auto-Close (Missed Check-In)"
-                        if was_skipped_checkin
-                        else "Midnight Auto-Close"
-                    )
-                    embed = discord.Embed(
-                        title=f"{title_prefix} — {shown_name} ({yesterday_str})",
-                        description=(
-                            f"Completion: **{result['completion_pct']:.1f}%** "
-                            f"({result['completed_count']}/{result['total_tasks']}) • "
-                            f"**{rp_str}**{fd_note}"
-                        ),
-                        color=effective_rank.color_int,
-                    )
-                    embed.set_image(url=f"attachment://{card_file.filename}")
-                    await summary_channel.send(embed=embed, file=card_file)
+                    if dry_run:
+                        if was_skipped_checkin:
+                            proj_pct, _, _, proj_net = (0.0, 0, 500, -500)
+                            outcome = "skipped_penalized"
+                            skipped_day_count += 1
+                        else:
+                            t_ids = sess["task_ids_list"]
+                            done_cnt = sum(1 for tid in t_ids if tid in set(sess["completed_ids_list"]))
+                            is_fd = bool(sess.get("is_free_day", False))
+                            from src.ranks import calculate_day_rp_breakdown
+                            proj_pct, _, _, proj_net = calculate_day_rp_breakdown(done_cnt, len(t_ids), is_free_day=is_fd)
+                            outcome = "free_day" if is_fd else "auto_closed"
+                        closed_count += 1
+                        details.append({"user_id": uid_str, "name": alias, "outcome": outcome, "net_rp": proj_net, "pct": proj_pct})
+                        continue
 
-            await asyncio.sleep(0.35)
+                    if was_skipped_checkin:
+                        sess, _ = await self.db.create_or_get_session(
+                            uid_int, yesterday_str, tasks_list, current_now
+                        )
+
+                    if sess is None or sess.get("status") == "closed":
+                        already_closed_count += 1
+                        details.append({"user_id": uid_str, "name": alias, "outcome": "already_logged_out", "net_rp": 0})
+                        continue
+
+                    result = await self.db.close_session_and_update_user(
+                        fresh_user, sess, current_now, cycle_info
+                    )
+                    self.invalidate_user_cache(uid_int)
+                    closed_count += 1
+                    if was_skipped_checkin:
+                        skipped_day_count += 1
+
+                    outcome = (
+                        "free_day"
+                        if result["is_free_day"]
+                        else ("skipped_penalized" if was_skipped_checkin else "auto_closed")
+                    )
+                    details.append({
+                        "user_id": uid_str,
+                        "name": alias,
+                        "outcome": outcome,
+                        "net_rp": result["net_rp"],
+                        "pct": result["completion_pct"],
+                    })
+                    logger.info(
+                        "Midnight [%s] %s (%s): %s (pct=%.1f%%, net_rp=%+d)",
+                        yesterday_str,
+                        alias,
+                        uid_str,
+                        outcome,
+                        result["completion_pct"],
+                        result["net_rp"],
+                    )
+
+                    if summary_channel is not None:
+                        updated_user = result["user"]
+                        shown_name = updated_user.get("display_name") or updated_user.get("username") or uid_str
+                        effective_rank = result["effective_rank"]
+                        card_buf = await asyncio.to_thread(
+                            render_logout_card,
+                            display_name=shown_name,
+                            session_date=yesterday_str,
+                            completion_pct=result["completion_pct"],
+                            earned_rp=result["earned_rp"],
+                            completed_count=result["completed_count"],
+                            missed_count=result["missed_count"],
+                            total_tasks=result["total_tasks"],
+                            rank=effective_rank,
+                            level=int(updated_user["level"]),
+                            cycle_rp=int(updated_user["cycle_rp"]),
+                            year_rp=int(updated_user["year_rp"]),
+                            cycle_info=cycle_info,
+                            is_clean_sweep=result["is_clean_sweep"],
+                            is_free_day=result["is_free_day"],
+                        )
+                        card_file = discord.File(card_buf, filename=f"autoclose_{uid_str}_{yesterday_str}.png")
+                        fd_note = " • **Free Day**" if result["is_free_day"] else ""
+                        rp_str = f"+{result['earned_rp']:,} RP" if result['earned_rp'] >= 0 else f"{result['earned_rp']:,} RP"
+                        title_prefix = (
+                            "Midnight Auto-Close (Missed Check-In)"
+                            if was_skipped_checkin
+                            else "Midnight Auto-Close"
+                        )
+                        embed = discord.Embed(
+                            title=f"{title_prefix} — {shown_name} ({yesterday_str})",
+                            description=(
+                                f"Completion: **{result['completion_pct']:.1f}%** "
+                                f"({result['completed_count']}/{result['total_tasks']}) • "
+                                f"**{rp_str}**{fd_note}"
+                            ),
+                            color=effective_rank.color_int,
+                        )
+                        embed.set_image(url=f"attachment://{card_file.filename}")
+                        await summary_channel.send(embed=embed, file=card_file)
+            except Exception as exc:
+                error_count += 1
+                logger.exception("Midnight [%s] error for %s (%s)", yesterday_str, alias, uid_str)
+                details.append({"user_id": uid_str, "name": alias, "outcome": "error", "error": str(exc)})
+
+            if not dry_run:
+                await asyncio.sleep(0.35)
 
         return {
             "date": yesterday_str,
+            "dry_run": dry_run,
             "closed_count": closed_count,
             "skipped_day_count": skipped_day_count,
             "already_closed_count": already_closed_count,
+            "error_count": error_count,
+            "details": details,
         }
 
     @tasks.loop(time=time(hour=0, minute=0, tzinfo=ZoneInfo("Asia/Kolkata")))
@@ -2007,6 +2073,181 @@ def register_commands(bot: YearArcBot) -> None:
         except Exception as exc:
             logger.exception("Error in /admin-adjust for %s: %s", user.id, exc)
             await interaction.followup.send(f"Admin adjust error: `{exc}`", ephemeral=True)
+
+    @bot.tree.command(name="admin-edit-task", description="[Admin] Add, edit, or remove a task for any member (bypasses locks/cooldown).")
+    @app_commands.allowed_installs(guilds=True, users=True)
+    @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+    @app_commands.describe(
+        user="Target member",
+        action="Action to perform (add, edit, remove)",
+        task_title="New task title (for add/edit; or task to remove if target_task is omitted)",
+        target_task="Existing task title or ID (for edit or remove)",
+    )
+    @app_commands.choices(
+        action=[
+            app_commands.Choice(name="add", value="add"),
+            app_commands.Choice(name="edit", value="edit"),
+            app_commands.Choice(name="remove", value="remove"),
+        ]
+    )
+    async def admin_edit_task_cmd(
+        interaction: discord.Interaction,
+        user: discord.User,
+        action: app_commands.Choice[str],
+        task_title: str = "",
+        target_task: str | None = None,
+    ) -> None:
+        await interaction.response.defer(ephemeral=True)
+        if not await _require_admin(interaction):
+            return
+
+        try:
+            u = await bot.db.get_user(user.id)
+            if u is None or not u.get("is_registered", False):
+                await interaction.followup.send(
+                    f"{user.mention} (`{user.id}`) is not registered yet.", ephemeral=True
+                )
+                return
+
+            act = action.value
+            clean_new = task_title.strip()[:100]
+            now = bot.now()
+            session_date = now.strftime("%Y-%m-%d")
+
+            async with bot.get_user_lock(user.id):
+                tasks_list = await bot.db.get_user_tasks(user.id)
+
+                if act == "add":
+                    if not clean_new:
+                        await interaction.followup.send("Provide `task_title` to add.", ephemeral=True)
+                        return
+                    if any(t["title"].strip().lower() == clean_new.lower() for t in tasks_list):
+                        await interaction.followup.send(
+                            f"Task **{clean_new}** already exists for {user.mention}.", ephemeral=True
+                        )
+                        return
+                    await bot.db.add_task(user.id, clean_new, now)
+                    action_note = f"Added **{clean_new}**"
+
+                elif act == "edit":
+                    lookup = (target_task or "").strip()
+                    if not lookup or not clean_new:
+                        await interaction.followup.send(
+                            "Provide both `target_task` (existing task) and `task_title` (new title).",
+                            ephemeral=True,
+                        )
+                        return
+                    norm_lookup = _normalize_task_query(lookup)
+                    match = next(
+                        (
+                            t for t in tasks_list
+                            if t["$id"] == lookup or _normalize_task_query(t["title"]) == norm_lookup
+                        ),
+                        None,
+                    )
+                    if match is None:
+                        await interaction.followup.send(
+                            f"Task `{lookup}` not found for {user.mention}.", ephemeral=True
+                        )
+                        return
+                    await bot.db.update_task_title(match["$id"], clean_new)
+                    action_note = f"Renamed **{match['title']}** → **{clean_new}**"
+
+                else:  # remove
+                    lookup = (target_task or clean_new).strip()
+                    if not lookup:
+                        await interaction.followup.send(
+                            "Provide `target_task` (or `task_title`) to remove.", ephemeral=True
+                        )
+                        return
+                    norm_lookup = _normalize_task_query(lookup)
+                    match = next(
+                        (
+                            t for t in tasks_list
+                            if t["$id"] == lookup or _normalize_task_query(t["title"]) == norm_lookup
+                        ),
+                        None,
+                    )
+                    if match is None:
+                        await interaction.followup.send(
+                            f"Task `{lookup}` not found for {user.mention}.", ephemeral=True
+                        )
+                        return
+                    await bot.db.remove_task(user.id, match["$id"])
+                    action_note = f"Removed **{match['title']}**"
+
+                updated_tasks = await bot.db.get_user_tasks(user.id)
+                synced_session = await bot.db.sync_open_session_tasks(
+                    user.id, session_date, updated_tasks
+                )
+                bot.invalidate_user_cache(user.id)
+                bot._tasks_cache[user.id] = (py_time.monotonic(), updated_tasks)
+                if synced_session is not None:
+                    bot._session_cache[(user.id, session_date)] = (
+                        py_time.monotonic(),
+                        synced_session,
+                    )
+
+            lines = [f"{i}. **{t['title']}**" for i, t in enumerate(updated_tasks, start=1)]
+            desc = f"{action_note} for {user.mention}.\n\n" + ("\n".join(lines) if lines else "*(no tasks)*")
+            if synced_session is not None:
+                desc += (
+                    f"\n\n🔄 Synced today's open session "
+                    f"(**{len(synced_session['completed_ids_list'])}/{len(synced_session['task_ids_list'])}**)."
+                )
+            embed = discord.Embed(
+                title=f"Admin Edit Task — {u.get('display_name') or user.display_name}",
+                description=desc[:4000],
+                color=0x3FB950,
+            )
+            await interaction.followup.send(embed=embed, ephemeral=True)
+        except Exception as exc:
+            logger.exception("Error in /admin-edit-task for %s: %s", user.id, exc)
+            await interaction.followup.send(f"Admin edit-task error: `{exc}`", ephemeral=True)
+
+    @bot.tree.command(name="admin-run-midnight", description="[Admin] Dry-run or force-execute the midnight IST auto-close for yesterday.")
+    @app_commands.allowed_installs(guilds=True, users=True)
+    @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+    @app_commands.describe(dry_run="Preview outcomes without modifying DB (default True)")
+    async def admin_run_midnight_cmd(
+        interaction: discord.Interaction, dry_run: bool = True
+    ) -> None:
+        await interaction.response.defer(ephemeral=True)
+        if not await _require_admin(interaction):
+            return
+
+        try:
+            res = await bot.run_midnight_auto_close(dry_run=dry_run)
+            lines = []
+            for d in res["details"][:25]:
+                out = d["outcome"]
+                if out == "error":
+                    lines.append(f"❌ **{d['name']}** — `error`: {d.get('error', '')[:80]}")
+                elif out == "already_logged_out":
+                    lines.append(f"⏭️ **{d['name']}** — `already_logged_out`")
+                elif out == "no_tasks":
+                    lines.append(f"⚪ **{d['name']}** — `no_tasks`")
+                else:
+                    rp = d.get("net_rp", 0)
+                    rp_s = f"+{rp:,}" if rp >= 0 else f"{rp:,}"
+                    lines.append(f"• **{d['name']}** — `{out}` ({d.get('pct', 0.0):.1f}% • **{rp_s} RP**)")
+
+            mode = "DRY RUN" if dry_run else "EXECUTED"
+            embed = discord.Embed(
+                title=f"Midnight Auto-Close ({mode}) — {res['date']} IST",
+                description=(
+                    f"**Processed/Closed:** `{res['closed_count']}` | "
+                    f"**Skipped (-500 RP):** `{res['skipped_day_count']}` | "
+                    f"**Already Closed:** `{res['already_closed_count']}` | "
+                    f"**Errors:** `{res['error_count']}`\n\n"
+                    + ("\n".join(lines) if lines else "No registered users.")
+                )[:4000],
+                color=0x7AA2F7 if dry_run else 0x3FB950,
+            )
+            await interaction.followup.send(embed=embed, ephemeral=True)
+        except Exception as exc:
+            logger.exception("Error in /admin-run-midnight: %s", exc)
+            await interaction.followup.send(f"Admin midnight error: `{exc}`", ephemeral=True)
 
 
 def main() -> None:
